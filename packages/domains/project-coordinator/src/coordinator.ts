@@ -1,9 +1,11 @@
 import type {
+  HumanNeeded,
   ProjectCapabilityDirectory,
   ProjectCoordinationView,
   Task,
   WorkerRequirement
 } from '@sciforge/collaboration-contracts'
+import { computeTaskCreateProposalDigest } from '@sciforge/collaboration-contracts'
 import {
   execute,
   expectCapabilityDirectory,
@@ -46,13 +48,6 @@ export interface CoordinatorPlannerPort {
   }>): Promise<ProjectPlan>
 }
 
-export class ProposalDigestUnavailableError extends Error {
-  constructor() {
-    super('A has not published the public Task proposal digest helper.')
-    this.name = 'ProposalDigestUnavailableError'
-  }
-}
-
 export class Coordinator {
   private readonly outbox: DurableAOutbox
 
@@ -68,7 +63,11 @@ export class Coordinator {
     let recovered = 0
     for (const entry of await this.journal.pendingEntries()) {
       const request = entry.request as Partial<BCloudRequest>
-      if (request.type !== 'task.create' && request.type !== 'task.retry') continue
+      if (
+        request.type !== 'task.create' &&
+        request.type !== 'task.retry' &&
+        request.type !== 'human.needed.create'
+      ) continue
       await this.outbox.replay(entry.idempotencyKey, {})
       recovered += 1
     }
@@ -93,8 +92,43 @@ export class Coordinator {
     }
   }
 
-  requestTaskProposalConfirmation(): never {
-    throw new ProposalDigestUnavailableError()
+  async requestTaskProposalConfirmation(input: Readonly<{
+    projectId: string
+    proposal: TaskProposal
+    sourceInboxMessageId: string
+    targetUserId: string
+    prompt: string
+    requiredAssurance: 'verified' | 'strong'
+    expiresAt: string
+  }>): Promise<HumanNeeded> {
+    assertCloudSafeProposal(input.proposal)
+    assertCloudSafeText(input.prompt)
+    const proposalDigest = computeTaskCreateProposalDigest({
+      projectId: input.projectId,
+      assigneeAgentId: input.proposal.assigneeAgentId,
+      title: input.proposal.title,
+      objective: input.proposal.objective,
+      completionCriteria: input.proposal.completionCriteria,
+      dependencyTaskIds: input.proposal.dependencyTaskIds,
+      requiredCapabilities: input.proposal.requiredCapabilities,
+      resourceRefIds: input.proposal.resourceRefIds,
+      authorizationRequirements: []
+    })
+    const cloudKey = operationKey(
+      `task-proposal-confirmation:${input.sourceInboxMessageId}:${input.targetUserId}:${proposalDigest}`
+    )
+    const response = await this.outbox.sendOnce(cloudKey, {}, () => ({
+      protocolVersion: '1.0', requestId: operationRequestId(cloudKey), idempotencyKey: cloudKey,
+      type: 'human.needed.create', projectId: input.projectId, sourceKind: 'coordinator',
+      sourceInboxMessageId: input.sourceInboxMessageId, targetUserId: input.targetUserId,
+      requiredAssurance: input.requiredAssurance, prompt: input.prompt,
+      confirmableAction: { kind: 'tasks.create', projectId: input.projectId, proposalDigest },
+      expiresAt: input.expiresAt
+    }))
+    if (response.type !== 'rest.entity' || response.entity.type !== 'human_needed') {
+      throw new Error('A returned an unexpected human.needed.create response.')
+    }
+    return response.entity
   }
 
   async plan(projectId: string, planner: CoordinatorPlannerPort): Promise<ProjectPlan> {

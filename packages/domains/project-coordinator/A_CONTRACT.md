@@ -1,13 +1,8 @@
 # A contract pin
 
-- Commit: `e7829276e34422a95133a6e1c5a602d79c0d79ed`
-- Official contracts tgz SHA-256: `4a838d173637022bee7b53a1e3d9b2bdf4017ac741302d10d7b4771bde16b22c`
+- Commit: `8c88e811b9ab0757c75e2c0a52c7e93c065ce496`
+- Official contracts tgz SHA-256: `411ceb837d6c8b35021a61cfda462d5c5399b32a5b775e81bc92572dfd6f6a5d`
 
-The A package is not copied into this B/C-only branch. Isolated verification uses
-the locally available 41-blob A contract source snapshot. An ordinary `npm pack`
-of that snapshot hashes to
-`c9675cf48e6482ba178e0836bbfb42e3f4273cd595dc7daf22fa896f0dfd35f3`,
-so it is not accepted as a substitute for the official release artifact.
-
-Formal packed-artifact integration remains blocked until the official tgz is
-available. B must verify the file against the pinned SHA before consuming it.
+The integration branch consumes `@sciforge/collaboration-contracts@0.2.0` from
+A R0.1. The published Task proposal digest helper is the only implementation B
+uses for immutable `tasks.create` confirmation binding.

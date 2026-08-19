@@ -27,7 +27,7 @@
     "typecheck": "tsc --noEmit -p tsconfig.json"
   },
   "dependencies": {
-    "@sciforge/collaboration-contracts": "0.1.0",
+    "@sciforge/collaboration-contracts": "0.2.0",
     "@sciforge/domain-collaboration": "1.0.0",
     "@sciforge/domain-sdk": "^0.2.1",
     "zod": "^4.4.3"

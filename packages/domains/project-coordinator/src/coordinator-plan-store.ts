@@ -31,10 +31,15 @@ const projectPlanSchema = z.object({
   tasks: z.array(taskProposalSchema).min(1).max(1_000)
 }).strict()
 
+const planStateSchema = z.preprocess(
+  (value) => value === 'awaiting_proposal_digest' ? 'awaiting_confirmation' : value,
+  z.literal('awaiting_confirmation')
+)
+
 const planRecordSchema = z.object({
   sourceInboxMessageId: inboxMessageIdSchema,
   plan: projectPlanSchema,
-  state: z.literal('awaiting_proposal_digest'),
+  state: planStateSchema,
   savedAt: timestampSchema
 }).strict()
 
@@ -63,7 +68,7 @@ export class FileCoordinatorPlanStore {
       saved = planRecordSchema.parse({
         sourceInboxMessageId,
         plan,
-        state: 'awaiting_proposal_digest',
+        state: 'awaiting_confirmation',
         savedAt
       })
       if (existing) {

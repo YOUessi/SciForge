@@ -4,7 +4,7 @@
 
 Authoritative source: `src/main/modules/index.ts`
 
-Registered actions: **236**
+Registered actions: **237**
 
 | Action ID | Version | Audiences | Effect | Approval | Scope |
 | --- | --- | --- | --- | --- | --- |
@@ -168,6 +168,7 @@ Registered actions: **236**
 | `project-dag.goal.save` | 1.0.0 | ui, agent, system | compute | none | workspace |
 | `project-dag.update` | 1.0.0 | ui, agent, system | compute | none | workspace |
 | `project-dag.view` | 1.0.0 | ui, agent, system | read | none | workspace |
+| `project.coordinator.status.read` | 1.0.0 | ui, agent, system | read | none | global |
 | `remote-ssh.bindings.get` | 1.0.0 | ui | read | none | workspace |
 | `remote-ssh.bindings.save` | 1.0.0 | ui | external-write | confirmation | workspace |
 | `remote-ssh.command.cancel` | 1.0.0 | ui, agent | external-write | confirmation | workspace |
@@ -43168,6 +43169,80 @@ Reads the canonical committed Project graph and current update state.
     "status"
   ],
   "title": "View Project DAG"
+}
+```
+
+## `project.coordinator.status.read`
+
+Reads Coordinator and Worker recovery state.
+
+- Version: `1.0.0`
+- Audiences: ui, agent, system
+- Effect: `read`
+- Approval: none
+- Scope: global
+
+### Contract
+
+```json
+{
+  "concurrency": {
+    "idempotency": "none",
+    "revision": "none"
+  },
+  "contractVersion": 1,
+  "inputSchema": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "additionalProperties": false,
+    "properties": {},
+    "type": "object"
+  },
+  "outputSchema": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "additionalProperties": false,
+    "properties": {
+      "active": {
+        "type": "boolean"
+      },
+      "agentId": {
+        "pattern": "^agt_[A-Za-z0-9](?:[A-Za-z0-9_]{10,62}[A-Za-z0-9])$",
+        "type": "string"
+      },
+      "connected": {
+        "type": "boolean"
+      },
+      "pendingCoordinatorPlans": {
+        "maximum": 9007199254740991,
+        "minimum": 0,
+        "type": "integer"
+      },
+      "pendingWorkerExecutions": {
+        "maximum": 9007199254740991,
+        "minimum": 0,
+        "type": "integer"
+      },
+      "runningWorkerExecutions": {
+        "maximum": 9007199254740991,
+        "minimum": 0,
+        "type": "integer"
+      }
+    },
+    "required": [
+      "active",
+      "connected",
+      "runningWorkerExecutions",
+      "pendingWorkerExecutions",
+      "pendingCoordinatorPlans"
+    ],
+    "type": "object"
+  },
+  "resourceKinds": [],
+  "tags": [
+    "project",
+    "coordinator",
+    "worker"
+  ],
+  "title": "Inspect B Runtime"
 }
 ```
 
@@ -90650,6 +90725,7 @@ Releases an open Workspace Preview session.
 | Identity and Access |  |  |
 | OpenContent Connection |  |  |
 | Paper Radar | paperRadar: |  |
+| Project Coordinator |  |  |
 | Project DAG | projectDag: |  |
 | Remote SSH |  |  |
 | Research Checkpoints |  |  |

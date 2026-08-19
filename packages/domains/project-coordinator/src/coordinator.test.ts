@@ -8,12 +8,15 @@ import type {
   ProjectCoordinationView,
   RestResponse
 } from '@sciforge/collaboration-contracts'
+import { computeTaskCreateProposalDigest } from '@sciforge/collaboration-contracts'
 import {
   TEST_IDS,
+  TEST_LATER_TIMESTAMP,
+  humanNeededFixture,
   projectCapabilityDirectoryFixture,
   projectCoordinationViewFixture
 } from '@sciforge/collaboration-contracts/testing'
-import { Coordinator, ProposalDigestUnavailableError } from './coordinator.js'
+import { Coordinator } from './coordinator.js'
 import { FileWorkerJournal } from './journal.js'
 import type { BCloudRequest } from './ports.js'
 import { taskFixture } from './test-fixtures.js'
@@ -91,12 +94,65 @@ test('Coordinator reads A views and creates confirmed Tasks through durable outb
   assert.equal(await journal.pendingCount(), 0)
 })
 
-test('Coordinator exposes one explicit blocker instead of copying A stableDigest', async () => {
+test('Coordinator requests immutable Task confirmation with A public proposal digest', async () => {
+  const requests: BCloudRequest[] = []
   const journal = new FileWorkerJournal(join(await mkdtemp(join(tmpdir(), 'b-coordinator-')), 'state.json'))
-  const coordinator = new Coordinator({ execute: async () => { throw new Error('unused') } }, {
+  const coordinator = new Coordinator({ execute: async (request) => {
+    requests.push(structuredClone(request))
+    return entity(request.requestId, {
+      ...humanNeededFixture,
+      sourceKind: 'coordinator',
+      taskId: null,
+      executionId: null,
+      sourceInboxMessageId: TEST_IDS.inboxMessageId,
+      confirmableAction: request.type === 'human.needed.create'
+        ? request.confirmableAction ?? null
+        : null
+    })
+  } }, {
     current: async () => ({ userId: 'usr_123456789012', agentId: 'agt_123456789012' })
   }, journal)
-  assert.throws(() => coordinator.requestTaskProposalConfirmation(), ProposalDigestUnavailableError)
+  const proposal = {
+    title: 'Analyze samples',
+    objective: 'Produce validated results.',
+    completionCriteria: [{ criterionId: 'cri_123456789012', text: 'Result is validated.' }],
+    dependencyTaskIds: [],
+    requiredCapabilities: {
+      capabilityIds: [], vpnAccessIds: [], slurmClusterIds: [], requiredResourceRefIds: []
+    },
+    resourceRefIds: [],
+    assigneeAgentId: TEST_IDS.agentId
+  }
+
+  await coordinator.requestTaskProposalConfirmation({
+    projectId: TEST_IDS.projectId,
+    proposal,
+    sourceInboxMessageId: TEST_IDS.inboxMessageId,
+    targetUserId: TEST_IDS.userId,
+    prompt: 'Approve this Task proposal?',
+    requiredAssurance: 'verified',
+    expiresAt: TEST_LATER_TIMESTAMP
+  })
+
+  const request = requests[0]
+  assert.equal(request?.type, 'human.needed.create')
+  if (request?.type !== 'human.needed.create') throw new Error('Missing human.needed.create.')
+  assert.deepEqual(request.confirmableAction, {
+    kind: 'tasks.create',
+    projectId: TEST_IDS.projectId,
+    proposalDigest: computeTaskCreateProposalDigest({
+      projectId: TEST_IDS.projectId,
+      assigneeAgentId: proposal.assigneeAgentId,
+      title: proposal.title,
+      objective: proposal.objective,
+      completionCriteria: proposal.completionCriteria,
+      dependencyTaskIds: proposal.dependencyTaskIds,
+      requiredCapabilities: proposal.requiredCapabilities,
+      resourceRefIds: proposal.resourceRefIds,
+      authorizationRequirements: []
+    })
+  })
+  assert.equal(await journal.pendingCount(), 0)
 })
 
 test('Coordinator rejects credential or local-path leakage before task.create', async () => {
