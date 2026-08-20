@@ -41,15 +41,29 @@ export class CollaborationSettingsService {
 
   async configure(baseUrl: string): Promise<CollaborationSettings> {
     const normalized = normalizeBaseUrl(baseUrl)
-    return this.writeCurrent((current) => current
-      ? { ...current, schemaVersion: 2, baseUrl: normalized }
-      : { schemaVersion: 2, baseUrl: normalized, installationId: installationId() })
+    return this.writeCurrent((current) => {
+      if (!current) return { schemaVersion: 2, baseUrl: normalized, installationId: installationId() }
+      if (current.baseUrl === normalized) return current
+      return {
+        schemaVersion: 2,
+        baseUrl: normalized,
+        installationId: current.installationId
+      }
+    })
   }
 
   async bindDevice(deviceId: string): Promise<CollaborationSettings> {
     return this.writeCurrent((current) => {
       if (!current) throw new Error('Configure the collaboration service before binding a cloud Device.')
-      return { ...current, schemaVersion: 2, deviceId }
+      if (current.deviceId === deviceId) return current
+      const {
+        agentId: _agentId,
+        capabilityProfileRevision: _profileRevision,
+        capabilityProfileExpiresAt: _profileExpiresAt,
+        pendingCapabilityProfileReport: _pendingProfile,
+        ...rest
+      } = current
+      return { ...rest, schemaVersion: 2, deviceId }
     })
   }
 

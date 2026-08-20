@@ -1,12 +1,27 @@
-import { createHash, randomUUID } from 'node:crypto'
+import {
+  createHash,
+  createPrivateKey,
+  createPublicKey,
+  generateKeyPairSync,
+  randomUUID,
+  sign,
+  type JsonWebKey as NodeJsonWebKey
+} from 'node:crypto'
 import { z } from 'zod'
 import {
+  canonicalEnrollmentBytes,
+  deviceCreateRequestSchema,
+  devicePlatformSchema,
+  ed25519PublicJwkSchema,
   restRequestSchema,
   type AgentInboxMessage,
   type AgentNode,
+  type DevicePlatform,
+  type Ed25519PublicJwk,
   type HumanEndpointBinding,
   type ParticipantProfile,
   type RestRequest,
+  type RestResponse,
   type UserPrincipal
 } from '@sciforge/collaboration-contracts'
 import type { DomainMainPackageSecretStoreHost } from '@sciforge/domain-sdk/package-storage'
@@ -21,10 +36,12 @@ import type { CollaborationCloudClient } from './cloud-client.js'
 import { collaborationRequestId } from './cloud-client.js'
 import { DurableCloudOutbox } from './outbox.js'
 import { CollaborationSettingsService } from './settings.js'
-import { CollaborationLocalStore } from './store.js'
+import { CollaborationLocalStore, EMPTY_COLLABORATION_LOCAL_STATE } from './store.js'
 
 export const COLLABORATION_OIDC_ACCESS_TOKEN_KEY = 'oidc-access-token' as const
 export const COLLABORATION_DEVICE_CREDENTIAL_KEY = 'device-credential' as const
+export const COLLABORATION_DEVICE_SIGNING_KEY = 'device-ed25519-private-jwk' as const
+export const COLLABORATION_PENDING_DEVICE_CREATE_KEY = 'pending-device-create' as const
 const PAIRING_POLL_KEY = 'pairing-poll' as const
 const WORKER_CAPABILITY = 'project.worker.v1' as const
 const COORDINATOR_CAPABILITY = 'project.coordinator.v1' as const
@@ -33,6 +50,44 @@ const pairingPollStateSchema = z.object({
   bindingRequestId: z.string().regex(/^zbr_[A-Za-z0-9](?:[A-Za-z0-9_]{10,62}[A-Za-z0-9])$/),
   expiresAt: z.iso.datetime({ offset: true })
 }).strict()
+
+const cloudIdentityOnboardingInputSchema = z.object({
+  accessToken: z.string().min(32).max(16_384).refine((value) => !/\s/u.test(value), {
+    message: 'OIDC access token cannot contain whitespace.'
+  }),
+  deviceDisplayName: z.string().trim().min(1).max(200),
+  platform: devicePlatformSchema,
+  capabilitySummary: z.array(z.string().regex(/^[a-z][a-z0-9_.-]{0,127}$/u)).max(256)
+    .refine((values) => new Set(values).size === values.length, 'Device capabilities must be unique')
+}).strict()
+
+const privateEd25519JwkSchema = z.object({
+  kty: z.literal('OKP'),
+  crv: z.literal('Ed25519'),
+  alg: z.literal('EdDSA'),
+  use: z.literal('sig'),
+  kid: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/u),
+  x: z.string().min(1).max(128),
+  d: z.string().min(1).max(128)
+}).strict()
+
+const pendingDeviceCreateSchema = z.object({
+  userId: z.string().regex(/^usr_[A-Za-z0-9](?:[A-Za-z0-9_]{10,62}[A-Za-z0-9])$/u),
+  expiresAt: z.iso.datetime({ offset: true }),
+  request: deviceCreateRequestSchema
+}).strict()
+
+export type CollaborationCloudIdentityOnboardingInput = Readonly<{
+  accessToken: string
+  deviceDisplayName: string
+  platform: DevicePlatform
+  capabilitySummary: readonly string[]
+}>
+
+export type CollaborationCloudIdentity = Readonly<{
+  userId: string
+  deviceId: string
+}>
 
 export type CollaborationConnectionState = Readonly<{
   state: 'unconfigured' | 'disconnected' | 'connecting' | 'connected' | 'recovering' | 'error'
@@ -204,10 +259,113 @@ export class CollaborationConnection {
 
   async configure(baseUrl: string): Promise<void> {
     await this.disconnect()
+    const previous = await this.options.settings.read()
     const settings = await this.options.settings.configure(baseUrl)
+    if (previous.settings && previous.settings.baseUrl !== settings.baseUrl) {
+      await Promise.all([
+        COLLABORATION_OIDC_ACCESS_TOKEN_KEY,
+        COLLABORATION_DEVICE_CREDENTIAL_KEY,
+        COLLABORATION_DEVICE_SIGNING_KEY,
+        COLLABORATION_PENDING_DEVICE_CREATE_KEY,
+        PAIRING_POLL_KEY
+      ].map((key) => this.options.packageSecrets.remove(key)))
+      await this.options.store.transact((draft) => {
+        const empty = structuredClone(EMPTY_COLLABORATION_LOCAL_STATE)
+        draft.lastInboxSequence = empty.lastInboxSequence
+        delete draft.user
+        delete draft.participant
+        draft.endpoints = empty.endpoints
+        draft.endpointLocators = empty.endpointLocators
+        draft.agents = empty.agents
+        draft.projections = empty.projections
+        draft.projects = empty.projects
+        draft.tasks = empty.tasks
+        draft.taskRuns = empty.taskRuns
+        draft.queue = empty.queue
+        draft.receipts = empty.receipts
+        draft.outbox = empty.outbox
+        draft.diagnostics = empty.diagnostics
+      })
+    }
     this.client = this.options.createCloudClient(settings.baseUrl)
     this.connectionState = { state: 'disconnected' }
     await this.refreshProviderCatalog()
+  }
+
+  /** Main-process only. The OIDC access token and Device private key never enter renderer state. */
+  async onboardCloudIdentity(
+    input: CollaborationCloudIdentityOnboardingInput
+  ): Promise<CollaborationCloudIdentity> {
+    const parsed = cloudIdentityOnboardingInputSchema.parse(input)
+    const configured = await this.options.settings.require()
+    const credential = { value: parsed.accessToken }
+    const me = await this.requireClient().me(credential)
+    let deviceId = configured.deviceId
+    if (deviceId) {
+      const devices = await this.requireClient().listDevices(credential)
+      const current = devices.devices.find((device) => (
+        device.deviceId === deviceId &&
+        device.installationId === configured.installationId &&
+        device.userId === me.userId &&
+        device.status === 'active'
+      ))
+      if (!current) deviceId = undefined
+    }
+    if (!deviceId) {
+      let pending = await this.pendingDeviceCreate(me.userId, configured.installationId)
+      if (!pending) {
+        const signingKey = await this.loadOrCreateDeviceSigningKey()
+        const enrollmentKey = `idem_device.enrollment.${randomUUID().replaceAll('-', '')}`
+        const enrollment = await this.requireClient().createDeviceEnrollment({
+          installationId: configured.installationId,
+          idempotencyKey: enrollmentKey
+        }, credential)
+        const facts = {
+          enrollmentId: enrollment.enrollmentId,
+          nonce: enrollment.nonce,
+          userId: me.userId,
+          installationId: configured.installationId,
+          expiresAt: enrollment.expiresAt
+        }
+        const signature = sign(
+          null,
+          canonicalEnrollmentBytes(facts),
+          signingKey.privateKey
+        ).toString('base64url')
+        const createKey = `idem_device.create.${digest(`${enrollment.enrollmentId}\u0000${signingKey.publicKey.kid}`).slice(0, 48)}`
+        pending = pendingDeviceCreateSchema.parse({
+          userId: me.userId,
+          expiresAt: enrollment.expiresAt,
+          request: {
+            enrollmentId: enrollment.enrollmentId,
+            nonce: enrollment.nonce,
+            installationId: configured.installationId,
+            displayName: parsed.deviceDisplayName,
+            platform: parsed.platform,
+            publicKeyJwk: signingKey.publicKey,
+            capabilitySummary: parsed.capabilitySummary,
+            signature,
+            idempotencyKey: createKey
+          }
+        })
+        await this.options.packageSecrets.write(
+          COLLABORATION_PENDING_DEVICE_CREATE_KEY,
+          JSON.stringify(pending)
+        )
+      }
+      const created = await this.requireClient().createDevice(pending.request, credential)
+      deviceId = created.device.deviceId
+      if (configured.deviceId && configured.deviceId !== deviceId) {
+        await this.options.packageSecrets.remove(COLLABORATION_DEVICE_CREDENTIAL_KEY)
+      }
+      await this.options.settings.bindDevice(deviceId)
+      await this.options.packageSecrets.remove(COLLABORATION_PENDING_DEVICE_CREATE_KEY)
+    } else {
+      await this.options.packageSecrets.remove(COLLABORATION_PENDING_DEVICE_CREATE_KEY)
+    }
+    await this.options.packageSecrets.write(COLLABORATION_OIDC_ACCESS_TOKEN_KEY, parsed.accessToken)
+    await this.refreshParticipant(me.userId)
+    return { userId: me.userId, deviceId }
   }
 
   async applyConnectionAction(input: CollaborationConnectionConnectInput): Promise<void> {
@@ -337,30 +495,123 @@ export class CollaborationConnection {
       nodeType: input.nodeType,
       capabilities: this.desiredCapabilities(input.capabilities)
     }
-    const response = await this.requireClient().execute(restRequestSchema.parse({
+    const existing = state.agents.find((agent) => (
+      agent.deviceId === settings.deviceId &&
+      agent.ownerUserId === state.user?.userId &&
+      agent.lifecycleStatus === 'active'
+    ))
+    if (existing) {
+      if (await this.options.packageSecrets.has(COLLABORATION_DEVICE_CREDENTIAL_KEY)) {
+        await this.completeAgentRegistration(existing)
+        return existing
+      }
+      return this.recoverAgentCredential(existing, credential)
+    }
+
+    const registrationRequest = restRequestSchema.parse({
       protocolVersion: '1.0',
       requestId: collaborationRequestId(),
       type: 'agent.register',
       idempotencyKey: `idem_agent.register.${digest(JSON.stringify(registrationIntent)).slice(0, 48)}`,
       ...registrationIntent
-    }), credential)
-    if (response.type === 'rest.error') throw new Error(response.error.message)
+    })
+    let response: RestResponse
+    try {
+      try {
+        response = await this.requireClient().execute(registrationRequest, credential)
+      } catch {
+        response = await this.requireClient().execute(registrationRequest, credential)
+      }
+    } catch (registrationError) {
+      const refreshed = await this.refreshParticipant(state.user.userId).catch(() => undefined)
+      const registered = refreshed?.agents.find((agent) => (
+        agent.deviceId === settings.deviceId &&
+        agent.ownerUserId === state.user?.userId &&
+        agent.lifecycleStatus === 'active'
+      ))
+      if (!registered) throw registrationError
+      return this.recoverAgentCredential(registered, credential)
+    }
+    if (response.type === 'rest.error') {
+      const refreshed = await this.refreshParticipant(state.user.userId).catch(() => undefined)
+      const registered = refreshed?.agents.find((agent) => (
+        agent.deviceId === settings.deviceId &&
+        agent.ownerUserId === state.user?.userId &&
+        agent.lifecycleStatus === 'active'
+      ))
+      if (registered) return this.recoverAgentCredential(registered, credential)
+      throw new Error(response.error.message)
+    }
     if (response.type !== 'agent.registered') {
       throw new Error(`Agent registration returned unexpected ${response.type}.`)
     }
     await this.options.packageSecrets.write(COLLABORATION_DEVICE_CREDENTIAL_KEY, response.deviceCredential)
-    await this.options.settings.rememberAgent(response.agent.agentId)
+    await this.completeAgentRegistration(response.agent)
+    return response.agent
+  }
+
+  private async completeAgentRegistration(agent: AgentNode): Promise<void> {
+    await this.options.settings.rememberAgent(agent.agentId)
     await this.options.store.transact((draft) => {
-      draft.agents = replaceBy(draft.agents, response.agent, (item) => item.agentId)
+      draft.agents = replaceBy(draft.agents, agent, (item) => item.agentId)
     })
     // Registration can atomically promote the first Agent to participant
     // primary and advance the participant revision. Refresh with the existing
     // user credential before connecting so renderer CAS inputs never expose the
     // pre-registration snapshot. The one-time device credential remains opaque
     // in the secret store until the device connection path reads it.
-    await this.refreshParticipant(state.user.userId)
+    await this.refreshParticipant(agent.ownerUserId)
     await this.connect()
-    return response.agent
+  }
+
+  private async recoverAgentCredential(
+    initialAgent: AgentNode,
+    credential: Readonly<{ value: string }>
+  ): Promise<AgentNode> {
+    let agent = initialAgent
+    let lastError: unknown
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      const request = restRequestSchema.parse({
+        protocolVersion: '1.0',
+        requestId: collaborationRequestId(),
+        type: 'agent.rotate_credential',
+        idempotencyKey: `idem_agent.rotate_credential.${digest([
+          agent.agentId,
+          String(agent.revision)
+        ].join('\u0000')).slice(0, 48)}`,
+        agentId: agent.agentId,
+        expectedRevision: agent.revision
+      })
+      try {
+        let response: RestResponse
+        try {
+          response = await this.requireClient().execute(request, credential)
+        } catch {
+          response = await this.requireClient().execute(request, credential)
+        }
+        if (response.type === 'rest.error') throw new Error(response.error.message)
+        if (response.type !== 'agent.credential_rotated') {
+          throw new Error(`Agent credential recovery returned unexpected ${response.type}.`)
+        }
+        await this.options.packageSecrets.write(
+          COLLABORATION_DEVICE_CREDENTIAL_KEY,
+          response.deviceCredential
+        )
+        await this.completeAgentRegistration(response.agent)
+        return response.agent
+      } catch (error) {
+        lastError = error
+        const refreshed = await this.refreshParticipant(agent.ownerUserId).catch(() => undefined)
+        const current = refreshed?.agents.find((candidate) => (
+          candidate.agentId === agent.agentId &&
+          candidate.deviceId === agent.deviceId &&
+          candidate.lifecycleStatus === 'active'
+        ))
+        if (!current || current.revision === agent.revision) break
+        agent = current
+      }
+    }
+    throw lastError
   }
 
   async selectPrimaryAgent(
@@ -782,6 +1033,66 @@ export class CollaborationConnection {
   private requireClient(): CollaborationCloudClient {
     if (!this.client) throw new Error('Collaboration service is not configured.')
     return this.client
+  }
+
+  private async loadOrCreateDeviceSigningKey(): Promise<Readonly<{
+    privateKey: ReturnType<typeof createPrivateKey>
+    publicKey: Ed25519PublicJwk
+  }>> {
+    const saved = await this.options.packageSecrets.read(COLLABORATION_DEVICE_SIGNING_KEY)
+    if (saved) {
+      const privateJwk = privateEd25519JwkSchema.parse(JSON.parse(saved) as unknown)
+      const privateKey = createPrivateKey({ key: privateJwk as NodeJsonWebKey, format: 'jwk' })
+      const derived = createPublicKey(privateKey).export({ format: 'jwk' })
+      const publicKey = ed25519PublicJwkSchema.parse({
+        kty: derived.kty,
+        crv: derived.crv,
+        alg: 'EdDSA',
+        use: 'sig',
+        kid: privateJwk.kid,
+        x: derived.x
+      })
+      if (publicKey.x !== privateJwk.x) throw new Error('Stored Device signing key is inconsistent.')
+      return { privateKey, publicKey }
+    }
+    const { privateKey } = generateKeyPairSync('ed25519')
+    const exported = privateKey.export({ format: 'jwk' })
+    if (!exported.x || !exported.d) throw new Error('Generated Device signing key is incomplete.')
+    const privateJwk = privateEd25519JwkSchema.parse({
+      kty: 'OKP',
+      crv: 'Ed25519',
+      alg: 'EdDSA',
+      use: 'sig',
+      kid: `device-${digest(exported.x).slice(0, 24)}`,
+      x: exported.x,
+      d: exported.d
+    })
+    const publicKey = ed25519PublicJwkSchema.parse({
+      kty: privateJwk.kty,
+      crv: privateJwk.crv,
+      alg: privateJwk.alg,
+      use: privateJwk.use,
+      kid: privateJwk.kid,
+      x: privateJwk.x
+    })
+    await this.options.packageSecrets.write(COLLABORATION_DEVICE_SIGNING_KEY, JSON.stringify(privateJwk))
+    return { privateKey, publicKey }
+  }
+
+  private async pendingDeviceCreate(
+    userId: string,
+    installationId: string
+  ): Promise<z.infer<typeof pendingDeviceCreateSchema> | undefined> {
+    const saved = await this.options.packageSecrets.read(COLLABORATION_PENDING_DEVICE_CREATE_KEY)
+    if (!saved) return undefined
+    const pending = pendingDeviceCreateSchema.parse(JSON.parse(saved) as unknown)
+    if (
+      pending.userId === userId &&
+      pending.request.installationId === installationId &&
+      Date.parse(pending.expiresAt) > this.now().getTime()
+    ) return pending
+    await this.options.packageSecrets.remove(COLLABORATION_PENDING_DEVICE_CREATE_KEY)
+    return undefined
   }
 
   private async requireUserCredential(): Promise<Readonly<{ value: string }>> {

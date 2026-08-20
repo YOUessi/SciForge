@@ -124,15 +124,18 @@ test('Coordinator requests immutable Task confirmation with A public proposal di
     assigneeAgentId: TEST_IDS.agentId
   }
 
-  await coordinator.requestTaskProposalConfirmation({
+  const requestInput = {
     projectId: TEST_IDS.projectId,
     proposal,
+    proposalOrdinal: 0,
     sourceInboxMessageId: TEST_IDS.inboxMessageId,
     targetUserId: TEST_IDS.userId,
     prompt: 'Approve this Task proposal?',
     requiredAssurance: 'verified',
     expiresAt: TEST_LATER_TIMESTAMP
-  })
+  } as const
+  await coordinator.requestTaskProposalConfirmation(requestInput)
+  await coordinator.requestTaskProposalConfirmation({ ...requestInput, proposalOrdinal: 1 })
 
   const request = requests[0]
   assert.equal(request?.type, 'human.needed.create')
@@ -152,6 +155,11 @@ test('Coordinator requests immutable Task confirmation with A public proposal di
       authorizationRequirements: []
     })
   })
+  assert.equal(requests[1]?.type, 'human.needed.create')
+  assert.notEqual(
+    'idempotencyKey' in requests[0]! ? requests[0].idempotencyKey : undefined,
+    'idempotencyKey' in requests[1]! ? requests[1].idempotencyKey : undefined
+  )
   assert.equal(await journal.pendingCount(), 0)
 })
 

@@ -81,6 +81,10 @@ export {
   FileCollaborationStateBackend
 } from './main/store.js'
 export type { CollaborationStateBackend } from './main/store.js'
+export type {
+  CollaborationCloudIdentity,
+  CollaborationCloudIdentityOnboardingInput
+} from './main/connection.js'
 
 type CapabilityEffect = 'read' | 'external-write'
 

@@ -29,6 +29,7 @@ export type BCRuntimeOptions = Readonly<{
   workerRunner: WorkerRunner
   plannerFor(message: AgentInboxMessage): AgentCoordinatorPlanner
   now?: () => Date
+  confirmationTtlMs?: number
   log?: (level: 'info' | 'warn' | 'error', message: string) => void
 }>
 
@@ -41,9 +42,14 @@ export class BCRuntime {
   }>>()
   private readonly projectTails = new Map<string, Promise<BCInboxOutcome>>()
   private readonly now: () => Date
+  private readonly confirmationTtlMs: number
 
   constructor(private readonly options: BCRuntimeOptions) {
     this.now = options.now ?? (() => new Date())
+    this.confirmationTtlMs = options.confirmationTtlMs ?? 24 * 60 * 60 * 1_000
+    if (!Number.isSafeInteger(this.confirmationTtlMs) || this.confirmationTtlMs <= 0) {
+      throw new Error('Coordinator confirmation TTL must be a positive integer.')
+    }
   }
 
   async activate(): Promise<void> {
@@ -96,7 +102,7 @@ export class BCRuntime {
       pendingWorkerExecutions: workerEntries.filter((entry) => (
         entry.phase !== 'succeeded' && entry.phase !== 'failed' && entry.phase !== 'manual_recovery'
       )).length,
-      pendingCoordinatorPlans: plans.length
+      pendingCoordinatorPlans: plans.filter((plan) => plan.state !== 'completed').length
     }
   }
 
@@ -139,14 +145,73 @@ export class BCRuntime {
     }
     const projectId = projectIdFor(message)
     if (!projectId || !isCoordinatorTrigger(message)) return { status: 'completed' }
-    if (await this.options.coordinatorPlans.get(message.inboxMessageId)) return { status: 'completed' }
     try {
-      const plan = await this.options.coordinator.plan(projectId, this.options.plannerFor(message))
-      await this.options.coordinatorPlans.save(
-        message.inboxMessageId,
-        plan,
-        this.now().toISOString()
-      )
+      if (payload.type === 'human.answer.received') {
+        const match = await this.options.coordinatorPlans.findByHumanRequestId(payload.answer.humanRequestId)
+        if (!match) return { status: 'completed' }
+        if (match.record.plan.projectId !== projectId) {
+          throw new Error('Task proposal confirmation targets a different Project Plan.')
+        }
+        if (payload.answer.decision === null) {
+          throw new Error('Task proposal confirmation requires an explicit approve or reject decision.')
+        }
+        const persisted = await this.options.coordinatorPlans.recordAnswer(
+          payload.answer.humanRequestId,
+          { decision: payload.answer.decision, confirmationId: payload.answer.confirmationId },
+          this.now().toISOString()
+        )
+        const action = persisted.record.taskActions[persisted.taskIndex]!
+        if (action.state === 'rejected' || action.state === 'created') return { status: 'completed' }
+        if (action.state !== 'approved' || !action.confirmationId) {
+          throw new Error('Approved Task proposal confirmation was not durably recorded.')
+        }
+        const proposal = persisted.record.plan.tasks[persisted.taskIndex]!
+        const [created] = await this.options.coordinator.createTasks(projectId, [{
+          ...proposal,
+          confirmationId: action.confirmationId
+        }])
+        if (!created) throw new Error('A did not return the created Task.')
+        await this.options.coordinatorPlans.recordCreatedTask(
+          persisted.record.sourceInboxMessageId,
+          persisted.taskIndex,
+          created.taskId,
+          this.now().toISOString()
+        )
+        return { status: 'completed' }
+      }
+
+      let record = await this.options.coordinatorPlans.get(message.inboxMessageId)
+      if (!record) {
+        const plan = await this.options.coordinator.plan(projectId, this.options.plannerFor(message))
+        record = await this.options.coordinatorPlans.save(
+          message.inboxMessageId,
+          plan,
+          this.now().toISOString()
+        )
+      }
+      if (record.state === 'completed') return { status: 'completed' }
+      const { view } = await this.options.coordinator.context(projectId)
+      for (const action of record.taskActions) {
+        if (action.state !== 'awaiting_request') continue
+        const proposal = record.plan.tasks[action.taskIndex]!
+        const expiresAt = new Date(this.now().getTime() + this.confirmationTtlMs).toISOString()
+        const request = await this.options.coordinator.requestTaskProposalConfirmation({
+          projectId,
+          proposal,
+          proposalOrdinal: action.taskIndex,
+          sourceInboxMessageId: record.sourceInboxMessageId,
+          targetUserId: view.project.ownerUserId,
+          prompt: `Approve Task proposal "${proposal.title}" for Agent ${proposal.assigneeAgentId}?`,
+          requiredAssurance: 'verified',
+          expiresAt
+        })
+        record = await this.options.coordinatorPlans.recordConfirmationRequest(
+          record.sourceInboxMessageId,
+          action.taskIndex,
+          request.humanRequestId,
+          this.now().toISOString()
+        )
+      }
       return { status: 'completed' }
     } catch (error) {
       if (error instanceof NoCoordinatorActionError) return { status: 'completed' }

@@ -34,6 +34,8 @@ import type {
 } from '../contract.js'
 import {
   CollaborationConnection,
+  type CollaborationCloudIdentity,
+  type CollaborationCloudIdentityOnboardingInput,
   type CollaborationInboxHandler
 } from './connection.js'
 import {
@@ -314,6 +316,14 @@ export class CollaborationRuntime {
   async configureConnection(baseUrl: string): Promise<CollaborationStatusSnapshot['connection']> {
     await this.requireConnection().configure(baseUrl)
     return (await this.status()).connection
+  }
+
+  async onboardCloudIdentity(
+    input: CollaborationCloudIdentityOnboardingInput
+  ): Promise<CollaborationCloudIdentity> {
+    const identity = await this.requireConnection().onboardCloudIdentity(input)
+    this.localAgentIdentity = (await this.settings.read()).settings?.agentId
+    return identity
   }
 
   async changeConnection(input: CollaborationConnectionConnectInput): Promise<CollaborationStatusSnapshot['connection']> {
