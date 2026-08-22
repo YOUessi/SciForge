@@ -9,6 +9,7 @@ import {
   projectIdSchema,
   resourceRefIdSchema,
   revisionSchema,
+  sha256Schema,
   taskCriterionSchema,
   taskIdSchema,
   timestampSchema,
@@ -36,7 +37,11 @@ const projectPlanSchema = z.object({
 const planTaskActionSchema = z.object({
   taskIndex: z.number().int().nonnegative(),
   state: z.enum(['awaiting_request', 'awaiting_confirmation', 'approved', 'rejected', 'created']),
+  confirmationAttempt: z.number().int().nonnegative().default(0),
   humanRequestId: humanRequestIdSchema.optional(),
+  humanRequestRevision: revisionSchema.optional(),
+  humanRequestExpiresAt: timestampSchema.optional(),
+  proposalDigest: sha256Schema.optional(),
   confirmationId: confirmationIdSchema.optional(),
   taskId: taskIdSchema.optional(),
   updatedAt: timestampSchema
@@ -135,19 +140,47 @@ export class FileCoordinatorPlanStore {
   async recordConfirmationRequest(
     sourceInboxMessageId: string,
     taskIndex: number,
-    humanRequestId: string,
+    request: Readonly<{
+      humanRequestId: string
+      revision: number
+      expiresAt: string
+      proposalDigest: string
+    }>,
     updatedAt: string
   ): Promise<CoordinatorPlanRecord> {
     return this.update(sourceInboxMessageId, updatedAt, (record) => {
       const action = requireTaskAction(record, taskIndex)
-      if (action.humanRequestId && action.humanRequestId !== humanRequestId) {
+      if (action.humanRequestId && action.humanRequestId !== request.humanRequestId) {
         throw new Error('Task proposal confirmation identity is immutable.')
       }
       if (action.state !== 'awaiting_request') return
       record.taskActions[taskIndex] = {
         ...action,
         state: 'awaiting_confirmation',
-        humanRequestId,
+        humanRequestId: request.humanRequestId,
+        humanRequestRevision: request.revision,
+        humanRequestExpiresAt: request.expiresAt,
+        proposalDigest: request.proposalDigest,
+        updatedAt
+      }
+    })
+  }
+
+  async retryConfirmationRequest(
+    sourceInboxMessageId: string,
+    taskIndex: number,
+    humanRequestId: string,
+    updatedAt: string
+  ): Promise<CoordinatorPlanRecord> {
+    return this.update(sourceInboxMessageId, updatedAt, (record) => {
+      const action = requireTaskAction(record, taskIndex)
+      if (action.state !== 'awaiting_confirmation' || action.humanRequestId !== humanRequestId) {
+        throw new Error('Only the current pending Task proposal confirmation may be retried.')
+      }
+      record.taskActions[taskIndex] = {
+        taskIndex: action.taskIndex,
+        state: 'awaiting_request',
+        confirmationAttempt: action.confirmationAttempt + 1,
         updatedAt
       }
     })

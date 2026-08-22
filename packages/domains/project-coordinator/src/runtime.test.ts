@@ -221,6 +221,7 @@ test('B durably drives Project Plan through A confirmation to one idempotent Tas
       ) => {
         confirmationCalls += 1
         assert.equal(input.sourceInboxMessageId, TEST_IDS.inboxMessageId)
+        assert.equal(input.requestAttempt, 0)
         assert.equal(input.targetUserId, TEST_IDS.userId)
         assert.deepEqual(input.proposal, proposal)
         return {
@@ -258,6 +259,8 @@ test('B durably drives Project Plan through A confirmation to one idempotent Tas
   const awaiting = await plans.get(TEST_IDS.inboxMessageId)
   assert.equal(awaiting?.state, 'awaiting_confirmations')
   assert.equal(awaiting?.taskActions[0]?.humanRequestId, TEST_IDS.humanRequestId)
+  assert.equal(awaiting?.taskActions[0]?.humanRequestRevision, humanNeededFixture.revision)
+  assert.equal(awaiting?.taskActions[0]?.proposalDigest, 'a'.repeat(64))
   assert.equal(confirmationCalls, 1)
 
   const approved = humanAnswerReceived('approve')
@@ -270,6 +273,98 @@ test('B durably drives Project Plan through A confirmation to one idempotent Tas
   assert.equal(confirmationCalls, 1)
   assert.equal(createCalls, 1)
   assert.equal((await runtime.status()).pendingCoordinatorPlans, 0)
+  await runtime.dispose()
+})
+
+test('B replaces an A-cancelled confirmation on recovery with a new durable attempt', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'b-runtime-confirmation-recovery-'))
+  const plans = new FileCoordinatorPlanStore(join(directory, 'plans.json'))
+  const proposal = {
+    title: 'Analyze samples',
+    objective: 'Produce a validated analysis.',
+    completionCriteria: [{ criterionId: TEST_IDS.firstCriterionId, text: 'Analysis is validated.' }],
+    dependencyTaskIds: [],
+    requiredCapabilities: {
+      capabilityIds: [], vpnAccessIds: [], slurmClusterIds: [], requiredResourceRefIds: []
+    },
+    resourceRefIds: [],
+    assigneeAgentId: TEST_IDS.secondAgentId
+  }
+  await plans.save(TEST_IDS.inboxMessageId, {
+    projectId: TEST_IDS.projectId,
+    basedOnProjectRevision: 1,
+    objective: 'Analyze the Project inputs.',
+    tasks: [proposal]
+  }, TEST_TIMESTAMP)
+  await plans.recordConfirmationRequest(TEST_IDS.inboxMessageId, 0, {
+    humanRequestId: TEST_IDS.humanRequestId,
+    revision: 1,
+    expiresAt: TEST_LATER_TIMESTAMP,
+    proposalDigest: 'a'.repeat(64)
+  }, TEST_TIMESTAMP)
+
+  const newHumanRequestId = 'hrq_Second000001'
+  let requestedAttempt: number | undefined
+  const runtime = new BCRuntime({
+    node: {
+      register: () => () => undefined,
+      current: async () => ({
+        userId: TEST_IDS.userId, agentId: TEST_IDS.agentId, connected: true
+      }),
+      execute: async () => { throw new Error('unused') },
+      wake: () => undefined
+    },
+    journal: { entries: async () => [] } as unknown as FileWorkerJournal,
+    coordinatorPlans: plans,
+    coordinator: {
+      recoverPendingWrites: async () => 0,
+      context: async () => ({
+        view: {
+          project: { ownerUserId: TEST_IDS.userId },
+          humanRequests: [{
+            ...humanNeededFixture,
+            humanRequestId: TEST_IDS.humanRequestId,
+            sourceKind: 'coordinator',
+            taskId: null,
+            executionId: null,
+            sourceInboxMessageId: TEST_IDS.inboxMessageId,
+            status: 'cancelled'
+          }]
+        },
+        capabilities: {}
+      }),
+      requestTaskProposalConfirmation: async (
+        input: Parameters<Coordinator['requestTaskProposalConfirmation']>[0]
+      ) => {
+        requestedAttempt = input.requestAttempt
+        return {
+          ...humanNeededFixture,
+          humanRequestId: newHumanRequestId,
+          sourceKind: 'coordinator',
+          taskId: null,
+          executionId: null,
+          sourceInboxMessageId: TEST_IDS.inboxMessageId,
+          revision: 2,
+          confirmableAction: {
+            kind: 'tasks.create', projectId: TEST_IDS.projectId, proposalDigest: 'b'.repeat(64)
+          }
+        }
+      }
+    } as unknown as Coordinator,
+    workerRunner: { recoverPendingWrites: async () => 0 } as unknown as WorkerRunner,
+    plannerFor: () => { throw new Error('unused') },
+    now: () => new Date(TEST_TIMESTAMP)
+  })
+
+  await runtime.activate()
+  const recovered = await plans.get(TEST_IDS.inboxMessageId)
+  assert.equal(requestedAttempt, 1)
+  assert.equal(recovered?.state, 'awaiting_confirmations')
+  assert.equal(recovered?.taskActions[0]?.confirmationAttempt, 1)
+  assert.equal(recovered?.taskActions[0]?.humanRequestId, newHumanRequestId)
+  assert.equal(recovered?.taskActions[0]?.humanRequestRevision, 2)
+  assert.equal(recovered?.taskActions[0]?.proposalDigest, 'b'.repeat(64))
+  assert.equal(await plans.findByHumanRequestId(TEST_IDS.humanRequestId), undefined)
   await runtime.dispose()
 })
 

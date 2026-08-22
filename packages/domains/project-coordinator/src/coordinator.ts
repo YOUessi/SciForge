@@ -96,6 +96,7 @@ export class Coordinator {
     projectId: string
     proposal: TaskProposal
     proposalOrdinal: number
+    requestAttempt: number
     sourceInboxMessageId: string
     targetUserId: string
     prompt: string
@@ -104,6 +105,9 @@ export class Coordinator {
   }>): Promise<HumanNeeded> {
     if (!Number.isSafeInteger(input.proposalOrdinal) || input.proposalOrdinal < 0) {
       throw new Error('Task proposal ordinal must be a non-negative integer.')
+    }
+    if (!Number.isSafeInteger(input.requestAttempt) || input.requestAttempt < 0) {
+      throw new Error('Task proposal confirmation attempt must be a non-negative integer.')
     }
     assertCloudSafeProposal(input.proposal)
     assertCloudSafeText(input.prompt)
@@ -119,7 +123,7 @@ export class Coordinator {
       authorizationRequirements: []
     })
     const cloudKey = operationKey(
-      `task-proposal-confirmation:${input.sourceInboxMessageId}:${input.proposalOrdinal}:${input.targetUserId}:${proposalDigest}`
+      `task-proposal-confirmation:${input.sourceInboxMessageId}:${input.proposalOrdinal}:${input.requestAttempt}:${input.targetUserId}:${proposalDigest}`
     )
     const response = await this.outbox.sendOnce(cloudKey, {}, () => ({
       protocolVersion: '1.0', requestId: operationRequestId(cloudKey), idempotencyKey: cloudKey,

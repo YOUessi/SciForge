@@ -9,7 +9,10 @@ import {
   AgentCoordinatorPlanner,
   NoCoordinatorActionError
 } from './coordinator-planner.js'
-import { FileCoordinatorPlanStore } from './coordinator-plan-store.js'
+import {
+  FileCoordinatorPlanStore,
+  type CoordinatorPlanRecord
+} from './coordinator-plan-store.js'
 import { ExecutionFenceError } from './execution-fence.js'
 import { FileWorkerJournal, workerKey } from './journal.js'
 import { ManualRecoveryRequiredError, WorkerRunner } from './worker-runner.js'
@@ -33,6 +36,7 @@ export type BCRuntimeOptions = Readonly<{
   now?: () => Date
   confirmationTtlMs?: number
   workerRetryDelayMs?: number
+  coordinatorRetryDelayMs?: number
   log?: (level: 'info' | 'warn' | 'error', message: string) => void
 }>
 
@@ -47,16 +51,22 @@ export class BCRuntime {
   private readonly now: () => Date
   private readonly confirmationTtlMs: number
   private readonly workerRetryDelayMs: number
+  private readonly coordinatorRetryDelayMs: number
+  private coordinatorRecovery: Promise<void> | null = null
 
   constructor(private readonly options: BCRuntimeOptions) {
     this.now = options.now ?? (() => new Date())
     this.confirmationTtlMs = options.confirmationTtlMs ?? 24 * 60 * 60 * 1_000
     this.workerRetryDelayMs = options.workerRetryDelayMs ?? 15_000
+    this.coordinatorRetryDelayMs = options.coordinatorRetryDelayMs ?? 15_000
     if (!Number.isSafeInteger(this.confirmationTtlMs) || this.confirmationTtlMs <= 0) {
       throw new Error('Coordinator confirmation TTL must be a positive integer.')
     }
     if (!Number.isSafeInteger(this.workerRetryDelayMs) || this.workerRetryDelayMs <= 0) {
       throw new Error('Worker retry delay must be a positive integer.')
+    }
+    if (!Number.isSafeInteger(this.coordinatorRetryDelayMs) || this.coordinatorRetryDelayMs <= 0) {
+      throw new Error('Coordinator retry delay must be a positive integer.')
     }
   }
 
@@ -77,6 +87,8 @@ export class BCRuntime {
       if (entry.phase === 'succeeded' || entry.phase === 'failed' || entry.phase === 'manual_recovery') continue
       this.startWorker(entry.taskId, entry.executionId)
     }
+    await this.resumeCoordinatorPlans()
+    this.coordinatorRecovery = this.runCoordinatorRecovery(controller.signal)
     this.options.node.wake()
   }
 
@@ -89,11 +101,13 @@ export class BCRuntime {
     this.abortController = null
     for (const worker of this.workers.values()) worker.controller.abort(new Error('B runtime disposed.'))
     await Promise.allSettled([
+      ...(this.coordinatorRecovery ? [this.coordinatorRecovery] : []),
       ...[...this.workers.values()].map((worker) => worker.work),
       ...this.projectTails.values()
     ])
     this.workers.clear()
     this.projectTails.clear()
+    this.coordinatorRecovery = null
   }
 
   async status(): Promise<BCRuntimeStatus> {
@@ -197,35 +211,86 @@ export class BCRuntime {
           this.now().toISOString()
         )
       }
-      if (record.state === 'completed') return { status: 'completed' }
-      const { view } = await this.options.coordinator.context(projectId)
-      for (const action of record.taskActions) {
-        if (action.state !== 'awaiting_request') continue
-        const proposal = record.plan.tasks[action.taskIndex]!
-        const expiresAt = new Date(this.now().getTime() + this.confirmationTtlMs).toISOString()
-        const request = await this.options.coordinator.requestTaskProposalConfirmation({
-          projectId,
-          proposal,
-          proposalOrdinal: action.taskIndex,
-          sourceInboxMessageId: record.sourceInboxMessageId,
-          targetUserId: view.project.ownerUserId,
-          prompt: `Approve Task proposal "${proposal.title}" for Agent ${proposal.assigneeAgentId}?`,
-          requiredAssurance: 'verified',
-          expiresAt
-        })
-        record = await this.options.coordinatorPlans.recordConfirmationRequest(
-          record.sourceInboxMessageId,
-          action.taskIndex,
-          request.humanRequestId,
-          this.now().toISOString()
-        )
-      }
+      if (record.state !== 'completed') await this.advanceCoordinatorPlan(record)
       return { status: 'completed' }
     } catch (error) {
       if (error instanceof NoCoordinatorActionError) return { status: 'completed' }
       if (signal.aborted) return { status: 'retry', safeCode: 'bc_aborted' }
       this.options.log?.('warn', safeError(error))
       return { status: 'retry', safeCode: 'coordinator_processing_failed' }
+    }
+  }
+
+  private async advanceCoordinatorPlan(initialRecord: CoordinatorPlanRecord): Promise<void> {
+    let record = initialRecord
+    const { view } = await this.options.coordinator.context(record.plan.projectId)
+    for (const action of record.taskActions) {
+      if (action.state !== 'awaiting_confirmation' || !action.humanRequestId) continue
+      const authoritative = view.humanRequests.find((request) => (
+        request.humanRequestId === action.humanRequestId
+      ))
+      if (authoritative?.status !== 'cancelled' && authoritative?.status !== 'expired') continue
+      record = await this.options.coordinatorPlans.retryConfirmationRequest(
+        record.sourceInboxMessageId,
+        action.taskIndex,
+        action.humanRequestId,
+        this.now().toISOString()
+      )
+    }
+    for (const action of record.taskActions) {
+      if (action.state !== 'awaiting_request') continue
+      const proposal = record.plan.tasks[action.taskIndex]!
+      const expiresAt = new Date(this.now().getTime() + this.confirmationTtlMs).toISOString()
+      const request = await this.options.coordinator.requestTaskProposalConfirmation({
+        projectId: record.plan.projectId,
+        proposal,
+        proposalOrdinal: action.taskIndex,
+        requestAttempt: action.confirmationAttempt,
+        sourceInboxMessageId: record.sourceInboxMessageId,
+        targetUserId: view.project.ownerUserId,
+        prompt: `Approve Task proposal "${proposal.title}" for Agent ${proposal.assigneeAgentId}?`,
+        requiredAssurance: 'verified',
+        expiresAt
+      })
+      if (request.confirmableAction?.kind !== 'tasks.create') {
+        throw new Error('A returned HumanNeeded without the Task proposal digest.')
+      }
+      record = await this.options.coordinatorPlans.recordConfirmationRequest(
+        record.sourceInboxMessageId,
+        action.taskIndex,
+        {
+          humanRequestId: request.humanRequestId,
+          revision: request.revision,
+          expiresAt: request.expiresAt,
+          proposalDigest: request.confirmableAction.proposalDigest
+        },
+        this.now().toISOString()
+      )
+    }
+  }
+
+  private async resumeCoordinatorPlans(): Promise<void> {
+    for (const record of await this.options.coordinatorPlans.list()) {
+      if (record.state === 'completed') continue
+      try {
+        await this.advanceCoordinatorPlan(record)
+      } catch (error) {
+        this.options.log?.('warn', `Coordinator plan recovery deferred: ${safeError(error)}`)
+      }
+    }
+  }
+
+  private async runCoordinatorRecovery(signal: AbortSignal): Promise<void> {
+    while (!signal.aborted) {
+      try {
+        await delay(this.coordinatorRetryDelayMs, undefined, { signal })
+      } catch {
+        return
+      }
+      await this.options.coordinator.recoverPendingWrites().catch((error) => {
+        this.options.log?.('warn', `Coordinator outbox recovery deferred: ${safeError(error)}`)
+      })
+      await this.resumeCoordinatorPlans()
     }
   }
 

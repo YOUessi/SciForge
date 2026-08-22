@@ -128,6 +128,7 @@ test('Coordinator requests immutable Task confirmation with A public proposal di
     projectId: TEST_IDS.projectId,
     proposal,
     proposalOrdinal: 0,
+    requestAttempt: 0,
     sourceInboxMessageId: TEST_IDS.inboxMessageId,
     targetUserId: TEST_IDS.userId,
     prompt: 'Approve this Task proposal?',
@@ -135,7 +136,7 @@ test('Coordinator requests immutable Task confirmation with A public proposal di
     expiresAt: TEST_LATER_TIMESTAMP
   } as const
   await coordinator.requestTaskProposalConfirmation(requestInput)
-  await coordinator.requestTaskProposalConfirmation({ ...requestInput, proposalOrdinal: 1 })
+  await coordinator.requestTaskProposalConfirmation({ ...requestInput, requestAttempt: 1 })
 
   const request = requests[0]
   assert.equal(request?.type, 'human.needed.create')
