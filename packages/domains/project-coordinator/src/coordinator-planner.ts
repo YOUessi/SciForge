@@ -34,6 +34,11 @@ const modelProposalSchema = z.discriminatedUnion('kind', [
   }).strict()
 ])
 
+const modelProposalJsonSchema = JSON.stringify(z.toJSONSchema(modelProposalSchema, {
+  target: 'draft-07',
+  unrepresentable: 'throw'
+}))
+
 export class NoCoordinatorActionError extends Error {
   constructor(readonly reason: string) {
     super(reason)
@@ -61,7 +66,7 @@ export class AgentCoordinatorPlanner implements CoordinatorPlannerPort {
     let proposal = parse(first.state, first.text)
     if (!proposal) {
       const repaired = await this.agentExecution.run({
-        prompt: repairPrompt(input.view),
+        prompt: repairPrompt(input),
         clientDirectiveId: `${this.trigger.inboxMessageId}:coordinator-plan-repair`,
         allowedTools: [],
         interaction: 'background',
@@ -90,24 +95,38 @@ function prompt(input: Readonly<{
   view: ProjectCoordinationView
   capabilities: ProjectCapabilityDirectory
 }>): string {
-  return [
+  return planningPrompt(input, [
     'You are the SciForge Project Coordinator.',
-    'Return exactly one strict JSON object: either {"kind":"plan",...} or {"kind":"no_action","reason":"..."}.',
+    'Return exactly one strict JSON object and no Markdown.',
+  ])
+}
+
+function repairPrompt(input: Readonly<{
+  view: ProjectCoordinationView
+  capabilities: ProjectCapabilityDirectory
+}>): string {
+  return planningPrompt(input, [
+    'The prior response did not satisfy the Coordinator output contract.',
+    'Try once more. Return exactly one strict JSON object and no Markdown.',
+  ])
+}
+
+function planningPrompt(
+  input: Readonly<{
+    view: ProjectCoordinationView
+    capabilities: ProjectCapabilityDirectory
+  }>,
+  instructions: readonly string[]
+): string {
+  return [
+    ...instructions,
+    `The JSON object MUST validate against this JSON Schema: ${modelProposalJsonSchema}`,
     'Do not claim execution. Do not include credentials, local paths, file contents, tokens, or logs.',
     'Use only A ResourceRef IDs and Agent IDs present in the supplied A views.',
     'Assign only online Agents that meet every required capability.',
     `Trigger: ${JSON.stringify(input.view.projectId)}`,
     `A coordination view: ${JSON.stringify(input.view)}`,
     `A capability directory: ${JSON.stringify(input.capabilities)}`
-  ].join('\n')
-}
-
-function repairPrompt(view: ProjectCoordinationView): string {
-  return [
-    'The prior response was not valid strict Coordinator plan JSON.',
-    'Repair structure only; return JSON and no Markdown.',
-    `Project: ${view.projectId}`,
-    `Revision: ${view.projectRevision}`
   ].join('\n')
 }
 

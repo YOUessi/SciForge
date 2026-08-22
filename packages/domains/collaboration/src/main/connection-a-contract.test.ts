@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 
 import {
+  type AgentInboxMessage,
   type RestRequest,
   type RestResponse
 } from '@sciforge/collaboration-contracts'
@@ -10,6 +11,7 @@ import {
   TEST_LATER_TIMESTAMP,
   TEST_TIMESTAMP,
   agentCapabilityProfileFixture,
+  agentInboxMessageFixture,
   agentNodeFixture,
   humanEndpointBindingFixture,
   participantProfileFixture,
@@ -496,6 +498,74 @@ test('C replays an uncertain capability report with the exact durable payload', 
   assert.equal((await fixture.settings.read()).settings?.capabilityProfileRevision, 1)
 })
 
+test('C keeps Agent liveness online when durable Inbox work must be retried', async (context) => {
+  let markInboxAttempted!: () => void
+  const inboxAttempted = new Promise<void>((resolve) => { markInboxAttempted = resolve })
+  let releaseInbox!: () => void
+  const inboxRelease = new Promise<void>((resolve) => { releaseInbox = resolve })
+  const fixture = await connectionFixture({
+    device: true,
+    agent: true,
+    inboxHandler: {
+      handle: async () => {
+        markInboxAttempted()
+        await inboxRelease
+        throw new Error('Coordinator rejected the event before ACK')
+      }
+    }
+  })
+  context.after(async () => {
+    releaseInbox()
+    await fixture.connection.dispose()
+  })
+  fixture.secrets.set(COLLABORATION_DEVICE_CREDENTIAL_KEY, DEVICE_CREDENTIAL)
+  let pullCount = 0
+  fixture.client.pullAgentInbox = async () => {
+    pullCount += 1
+    return { messages: [agentInboxMessageFixture], nextSequence: 2 }
+  }
+  const heartbeatStatuses: Array<'online' | 'offline'> = []
+  fixture.client.execute = async (request) => {
+    if (request.type === 'endpoint.catalog.get') return endpointCatalog(request.requestId)
+    if (request.type === 'agent.heartbeat') {
+      heartbeatStatuses.push(request.connectionStatus)
+      return {
+        protocolVersion: '1.0', type: 'rest.entity', requestId: request.requestId,
+        entity: {
+          ...agentNodeFixture,
+          capabilities: request.capabilities,
+          connectionStatus: request.connectionStatus,
+          revision: request.expectedRevision + 1,
+          updatedAt: TEST_LATER_TIMESTAMP
+        }
+      }
+    }
+    assert.equal(request.type, 'agent.capability_profile.report')
+    return {
+      protocolVersion: '1.0', type: 'rest.entity', requestId: request.requestId,
+      entity: {
+        ...agentCapabilityProfileFixture,
+        ...request.profile,
+        revision: request.expectedProfileRevision + 1,
+        createdAt: request.profile.reportedAt,
+        updatedAt: request.profile.reportedAt
+      }
+    }
+  }
+
+  await fixture.connection.activate()
+  await inboxAttempted
+  await fixture.connection.setBCCapabilities(true)
+  fixture.connection.wake()
+  await new Promise<void>((resolve) => setImmediate(resolve))
+
+  assert.deepEqual(heartbeatStatuses, ['online', 'online'])
+  assert.equal(fixture.connection.state().state, 'connected')
+  assert.equal(pullCount, 1)
+  assert.equal(fixture.store.snapshot().lastInboxSequence, 0)
+  assert.equal(fixture.store.snapshot().outbox.length, 0)
+})
+
 test('Agent revocation removes only the C device credential and Agent binding', async () => {
   const fixture = await connectionFixture({ oidc: true, user: true, device: true, agent: true })
   fixture.secrets.set(COLLABORATION_DEVICE_CREDENTIAL_KEY, DEVICE_CREDENTIAL)
@@ -513,6 +583,7 @@ async function connectionFixture(options: Readonly<{
   user?: boolean
   device?: boolean
   agent?: boolean
+  inboxHandler?: Readonly<{ handle(message: AgentInboxMessage): Promise<void> }>
 }> = {}) {
   const initial: CollaborationLocalState = {
     ...structuredClone(EMPTY_COLLABORATION_LOCAL_STATE),
@@ -551,7 +622,7 @@ async function connectionFixture(options: Readonly<{
       wake: () => undefined
     } as unknown as DurableCloudOutbox,
     createCloudClient: () => client,
-    inboxHandler: { handle: async () => undefined }
+    inboxHandler: options.inboxHandler ?? { handle: async () => undefined }
   })
   return { connection, client, secrets, settings, store }
 }

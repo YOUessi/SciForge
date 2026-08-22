@@ -193,10 +193,11 @@ function assertCanonicalWriteResponse(
       response.receipt.type === 'projection.message.receipt'
     ) return
   } else if (request.type === 'inbox.ack') {
-    if (
-      response.type === 'rest.receipt' &&
-      response.receipt.type === 'inbox.receipt'
-    ) return
+    if (response.type === 'inbox.acked') {
+      const requestedSequence = request.throughSequence ?? request.sequence
+      if (requestedSequence !== undefined && response.ackedSequence >= requestedSequence) return
+      throw new Error('Cloud Inbox ACK response did not cover the requested sequence.')
+    }
   } else if (response.type === 'rest.receipt') {
     return
   }

@@ -124,6 +124,37 @@ test('restart reconciles an in-flight command and repeated wake calls still deli
   assert.equal(client.businessCommits, 1)
 })
 
+test('accepts the canonical inbox.acked response only when it covers the durable sequence', async () => {
+  const store = await localStore()
+  const secrets = new MemorySecretStore([['device-credential', DEVICE_CREDENTIAL]])
+  const request = {
+    protocolVersion: '1.0' as const,
+    requestId: TEST_IDS.requestId,
+    type: 'inbox.ack' as const,
+    idempotencyKey: 'idem_inbox.ack-canonical-01',
+    inboxMessageId: TEST_IDS.inboxMessageId,
+    sequence: 1
+  }
+  const client = new IdempotentCloudClient()
+  client.inboxAckedSequence = 1
+  const outbox = new DurableCloudOutbox({ store, packageSecrets: secrets, cloudClient: () => client })
+
+  await outbox.enqueue('inbox.ack', request)
+  await outbox.waitForIdle()
+  assert.equal(store.snapshot().outbox[0]?.state, 'delivered')
+
+  client.inboxAckedSequence = 0
+  await outbox.enqueue('inbox.ack', {
+    ...request,
+    requestId: 'req_InboxAckRequest0002',
+    idempotencyKey: 'idem_inbox.ack-canonical-02',
+    sequence: 2
+  })
+  await outbox.waitForIdle()
+  assert.equal(store.snapshot().outbox[1]?.state, 'failed')
+  assert.match(store.snapshot().outbox[1]?.error ?? '', /did not cover/u)
+})
+
 class IdempotentCloudClient implements CollaborationCloudClient {
   readonly me: CollaborationCloudClient['me'] = async () => { throw new Error('unused') }
   readonly createDeviceEnrollment: CollaborationCloudClient['createDeviceEnrollment'] = async () => { throw new Error('unused') }
@@ -132,6 +163,7 @@ class IdempotentCloudClient implements CollaborationCloudClient {
   attempts = 0
   businessCommits = 0
   dropNextResponse = false
+  inboxAckedSequence: number | undefined
   private readonly committed = new Map<string, RestResponse>()
 
   readonly execute = async (
@@ -140,6 +172,13 @@ class IdempotentCloudClient implements CollaborationCloudClient {
   ): Promise<RestResponse> => {
     assert.equal(credential?.value, DEVICE_CREDENTIAL)
     this.attempts += 1
+    if (request.type === 'inbox.ack' && this.inboxAckedSequence !== undefined) {
+      return {
+        protocolVersion: '1.0', type: 'inbox.acked', requestId: request.requestId,
+        ackedSequence: this.inboxAckedSequence,
+        nextSequence: this.inboxAckedSequence + 1
+      }
+    }
     const idempotencyKey = 'idempotencyKey' in request ? request.idempotencyKey : undefined
     assert.ok(idempotencyKey)
     let response = this.committed.get(idempotencyKey)

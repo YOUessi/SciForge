@@ -14,6 +14,7 @@ import type { CollaborationBCNodePort } from '@sciforge/domain-collaboration/bc-
 import type { Coordinator } from './coordinator.js'
 import type { AgentCoordinatorPlanner } from './coordinator-planner.js'
 import { FileCoordinatorPlanStore } from './coordinator-plan-store.js'
+import { ExecutionFenceError } from './execution-fence.js'
 import type { FileWorkerJournal } from './journal.js'
 import { BCRuntime } from './runtime.js'
 import { taskFixture } from './test-fixtures.js'
@@ -76,6 +77,94 @@ test('B durably queues a Task offer before C may ACK it', async () => {
     'journal-queue-committed',
     'worker-started'
   ])
+  await runtime.dispose()
+})
+
+test('B retries a durably queued Worker terminal write without requiring a new Inbox message', async () => {
+  let attempts = 0
+  let releaseSecondAttempt!: () => void
+  const secondAttempt = new Promise<void>((resolve) => { releaseSecondAttempt = resolve })
+  const runtime = new BCRuntime({
+    node: {
+      register: () => () => undefined,
+      current: async () => ({
+        userId: TEST_IDS.userId, agentId: TEST_IDS.agentId, connected: true
+      }),
+      execute: async () => { throw new Error('unused') },
+      wake: () => undefined
+    },
+    journal: {
+      entries: async () => [{
+        taskId: TEST_IDS.taskId,
+        executionId: TEST_IDS.executionId,
+        phase: 'terminal_queued',
+        updatedAt: TEST_TIMESTAMP,
+        pendingCloudKey: 'idem_worker_terminal_retry',
+        terminalStatus: 'succeeded'
+      }]
+    } as unknown as FileWorkerJournal,
+    coordinatorPlans: {
+      list: async () => []
+    } as unknown as FileCoordinatorPlanStore,
+    coordinator: {
+      recoverPendingWrites: async () => 0
+    } as unknown as Coordinator,
+    workerRunner: {
+      recoverPendingWrites: async () => 0,
+      run: async () => {
+        attempts += 1
+        if (attempts === 1) throw new Error('Project is paused.')
+        releaseSecondAttempt()
+      }
+    } as unknown as WorkerRunner,
+    plannerFor: () => { throw new Error('unused') },
+    workerRetryDelayMs: 1
+  })
+
+  await runtime.activate()
+  await secondAttempt
+  assert.equal(attempts, 2)
+  await runtime.dispose()
+})
+
+test('B never retries a Worker write after its execution fence becomes stale', async () => {
+  let attempts = 0
+  const runtime = new BCRuntime({
+    node: {
+      register: () => () => undefined,
+      current: async () => ({
+        userId: TEST_IDS.userId, agentId: TEST_IDS.agentId, connected: true
+      }),
+      execute: async () => { throw new Error('unused') },
+      wake: () => undefined
+    },
+    journal: {
+      entries: async () => [{
+        taskId: TEST_IDS.taskId,
+        executionId: TEST_IDS.executionId,
+        phase: 'terminal_queued',
+        updatedAt: TEST_TIMESTAMP,
+        pendingCloudKey: 'idem_stale_worker_terminal',
+        terminalStatus: 'succeeded'
+      }]
+    } as unknown as FileWorkerJournal,
+    coordinatorPlans: { list: async () => [] } as unknown as FileCoordinatorPlanStore,
+    coordinator: { recoverPendingWrites: async () => 0 } as unknown as Coordinator,
+    workerRunner: {
+      recoverPendingWrites: async () => 0,
+      run: async () => {
+        attempts += 1
+        throw new ExecutionFenceError('Task execution fence is stale.')
+      }
+    } as unknown as WorkerRunner,
+    plannerFor: () => { throw new Error('unused') },
+    workerRetryDelayMs: 1
+  })
+
+  await runtime.activate()
+  await new Promise((resolve) => setImmediate(resolve))
+  assert.equal(attempts, 1)
+  assert.equal((await runtime.status()).runningWorkerExecutions, 0)
   await runtime.dispose()
 })
 

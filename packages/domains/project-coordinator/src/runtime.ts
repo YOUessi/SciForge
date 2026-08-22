@@ -1,3 +1,4 @@
+import { setTimeout as delay } from 'node:timers/promises'
 import type { AgentInboxMessage } from '@sciforge/collaboration-contracts'
 import type {
   BCInboxOutcome,
@@ -9,6 +10,7 @@ import {
   NoCoordinatorActionError
 } from './coordinator-planner.js'
 import { FileCoordinatorPlanStore } from './coordinator-plan-store.js'
+import { ExecutionFenceError } from './execution-fence.js'
 import { FileWorkerJournal, workerKey } from './journal.js'
 import { ManualRecoveryRequiredError, WorkerRunner } from './worker-runner.js'
 
@@ -30,6 +32,7 @@ export type BCRuntimeOptions = Readonly<{
   plannerFor(message: AgentInboxMessage): AgentCoordinatorPlanner
   now?: () => Date
   confirmationTtlMs?: number
+  workerRetryDelayMs?: number
   log?: (level: 'info' | 'warn' | 'error', message: string) => void
 }>
 
@@ -43,12 +46,17 @@ export class BCRuntime {
   private readonly projectTails = new Map<string, Promise<BCInboxOutcome>>()
   private readonly now: () => Date
   private readonly confirmationTtlMs: number
+  private readonly workerRetryDelayMs: number
 
   constructor(private readonly options: BCRuntimeOptions) {
     this.now = options.now ?? (() => new Date())
     this.confirmationTtlMs = options.confirmationTtlMs ?? 24 * 60 * 60 * 1_000
+    this.workerRetryDelayMs = options.workerRetryDelayMs ?? 15_000
     if (!Number.isSafeInteger(this.confirmationTtlMs) || this.confirmationTtlMs <= 0) {
       throw new Error('Coordinator confirmation TTL must be a positive integer.')
+    }
+    if (!Number.isSafeInteger(this.workerRetryDelayMs) || this.workerRetryDelayMs <= 0) {
+      throw new Error('Worker retry delay must be a positive integer.')
     }
   }
 
@@ -225,15 +233,36 @@ export class BCRuntime {
     const key = workerKey(taskId, executionId)
     if (this.workers.has(key)) return
     const controller = new AbortController()
-    const work = this.options.workerRunner.run(taskId, executionId, controller.signal)
-      .catch((error) => {
-        const level = error instanceof ManualRecoveryRequiredError ? 'warn' : 'error'
-        this.options.log?.(level, safeError(error))
-      })
+    const work = this.runWorkerUntilSettled(taskId, executionId, controller.signal)
       .finally(() => {
         if (this.workers.get(key)?.work === work) this.workers.delete(key)
       })
     this.workers.set(key, { controller, work })
+  }
+
+  private async runWorkerUntilSettled(
+    taskId: string,
+    executionId: string,
+    signal: AbortSignal
+  ): Promise<void> {
+    while (!signal.aborted) {
+      try {
+        await this.options.workerRunner.run(taskId, executionId, signal)
+        return
+      } catch (error) {
+        if (error instanceof ManualRecoveryRequiredError || error instanceof ExecutionFenceError) {
+          this.options.log?.('warn', safeError(error))
+          return
+        }
+        if (signal.aborted) return
+        this.options.log?.('error', safeError(error))
+        try {
+          await delay(this.workerRetryDelayMs, undefined, { signal })
+        } catch {
+          return
+        }
+      }
+    }
   }
 
   private abortWorker(taskId: string, executionId: string, reason: string): void {

@@ -96,7 +96,7 @@ export class CollaborationConnection {
   private connectionState: CollaborationConnectionState = { state: 'unconfigured' }
   private providerOptions: readonly CollaborationProviderOption[] = []
   private abortController: AbortController | null = null
-  private pullTail: Promise<void> = Promise.resolve()
+  private pullInFlight: Promise<void> | null = null
   private background: Promise<void>[] = []
   private bcCapabilitiesEnabled: boolean
   private capabilityTail: Promise<void> = Promise.resolve()
@@ -623,7 +623,6 @@ export class CollaborationConnection {
     try {
       await this.heartbeat(credential, 'online')
       await this.refreshCapabilityProfile(credential)
-      await this.pullInbox(credential)
       this.connectionState = {
         state: 'connected',
         lastConnectedAt: this.now().toISOString()
@@ -633,6 +632,9 @@ export class CollaborationConnection {
         this.pollLoop(credential, controller.signal),
         this.notificationLoop(client, credential, controller.signal)
       ]
+      // Inbox work can invoke a long-running Coordinator or Worker. Liveness
+      // must not wait for that work or stop when an event remains unacknowledged.
+      void this.pullInbox(credential).catch((error) => this.recordError(error, true))
     } catch (error) {
       this.abortController = null
       this.recordError(error, true)
@@ -699,12 +701,12 @@ export class CollaborationConnection {
       try {
         await this.heartbeat(credential, 'online')
         await this.refreshCapabilityProfile(credential)
-        await this.pullInbox(credential)
         this.connectionState = {
           state: 'connected',
           lastConnectedAt: this.now().toISOString()
         }
         this.options.outbox.start()
+        this.scheduleInboxPull(credential)
       } catch (error) {
         this.recordError(error, true)
       }
@@ -763,7 +765,7 @@ export class CollaborationConnection {
       try {
         for await (const event of client.observeAgentInbox(credential, signal)) {
           if (event.type === 'inbox.available' && event.recipientType === 'agent') {
-            await this.pullInbox(credential)
+            this.scheduleInboxPull(credential)
           }
           if (event.type === 'connection.error') throw new Error(event.error.message)
         }
@@ -788,6 +790,7 @@ export class CollaborationConnection {
   }
 
   private pullInbox(credential: Readonly<{ value: string }>): Promise<void> {
+    if (this.pullInFlight) return this.pullInFlight
     const drain = async () => {
       const afterSequence = this.options.store.snapshot().lastInboxSequence
       const page = await this.requireClient().pullAgentInbox({
@@ -807,11 +810,19 @@ export class CollaborationConnection {
         await this.persistInboxAck(message)
       }
     }
-    // A rejected event must stop this cursor advance, but it must not poison
-    // the serialized pull tail forever. Explicit recovery can re-fetch the same
-    // unacknowledged event after the authorization/binding issue is repaired.
-    this.pullTail = this.pullTail.then(drain, drain)
-    return this.pullTail
+    // Coalesce WSS, poll, and explicit wake signals while one durable handler is
+    // active. The next poll re-fetches any message that arrived during this run.
+    const work = drain()
+    this.pullInFlight = work
+    const clear = () => {
+      if (this.pullInFlight === work) this.pullInFlight = null
+    }
+    void work.then(clear, clear)
+    return work
+  }
+
+  private scheduleInboxPull(credential: Readonly<{ value: string }>): void {
+    void this.pullInbox(credential).catch((error) => this.recordError(error, true))
   }
 
   private async wakeInbox(): Promise<void> {
