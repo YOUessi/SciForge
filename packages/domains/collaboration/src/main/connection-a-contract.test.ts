@@ -578,6 +578,30 @@ test('Agent revocation removes only the C device credential and Agent binding', 
   assert.equal(fixture.secrets.get(COLLABORATION_OIDC_ACCESS_TOKEN_KEY), OIDC_TOKEN)
 })
 
+test('C recovers a missing local Agent binding only from one active Agent on this Device', async () => {
+  const fixture = await connectionFixture({ oidc: true, user: true, device: true, agent: true })
+
+  assert.equal((await fixture.settings.read()).settings?.agentId, TEST_IDS.agentId)
+  await fixture.settings.rememberAgent(undefined)
+
+  assert.equal(await fixture.connection.localAgentId(), TEST_IDS.agentId)
+  assert.equal((await fixture.settings.read()).settings?.agentId, TEST_IDS.agentId)
+})
+
+test('C does not guess a missing local Agent binding when the Device has multiple candidates', async () => {
+  const fixture = await connectionFixture({ oidc: true, user: true, device: true, agent: true })
+  await fixture.settings.rememberAgent(undefined)
+  await fixture.store.transact((draft) => {
+    draft.agents.push({
+      ...structuredClone(agentNodeFixture),
+      agentId: 'agt_SecondDeviceAgent001'
+    })
+  })
+
+  assert.equal(await fixture.connection.localAgentId(), undefined)
+  assert.equal((await fixture.settings.read()).settings?.agentId, undefined)
+})
+
 async function connectionFixture(options: Readonly<{
   oidc?: boolean
   user?: boolean

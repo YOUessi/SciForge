@@ -1,7 +1,9 @@
 import { createHash, randomBytes } from 'node:crypto'
 import type {
+  Project,
   ProjectCapabilityDirectory,
   ProjectCoordinationView,
+  ProjectRecord,
   ResourceRef,
   RestResponse,
   Task
@@ -53,6 +55,20 @@ export function expectCoordinationView(response: RestResponse): ProjectCoordinat
 export function expectCapabilityDirectory(response: RestResponse): ProjectCapabilityDirectory {
   if (response.type !== 'rest.entity' || response.entity.type !== 'project_capability_directory') {
     throw new Error('A returned an unexpected capability directory response.')
+  }
+  return response.entity
+}
+
+export function expectProjectRecord(response: RestResponse): ProjectRecord {
+  if (response.type !== 'rest.entity' || response.entity.type !== 'project_record') {
+    throw new Error('A returned an unexpected ProjectRecord response.')
+  }
+  return response.entity
+}
+
+export function expectProject(response: RestResponse): Project {
+  if (response.type !== 'rest.entity' || response.entity.type !== 'project') {
+    throw new Error('A returned an unexpected Project response.')
   }
   return response.entity
 }

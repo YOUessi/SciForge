@@ -368,6 +368,82 @@ test('B replaces an A-cancelled confirmation on recovery with a new durable atte
   await runtime.dispose()
 })
 
+test('B keeps a submitted summary unacked while it awaits formal Owner review', async () => {
+  let handler: Parameters<CollaborationBCNodePort['register']>[0] | undefined
+  let reviewed: Parameters<Coordinator['reviewProjectRecord']>[0] | undefined
+  let planCalls = 0
+  const runtime = new BCRuntime({
+    node: {
+      register: (candidate) => { handler = candidate; return () => { handler = undefined } },
+      current: async () => ({ userId: TEST_IDS.userId, agentId: TEST_IDS.agentId, connected: true }),
+      execute: async () => { throw new Error('unused') },
+      wake: () => undefined
+    },
+    journal: { entries: async () => [] } as unknown as FileWorkerJournal,
+    coordinatorPlans: { list: async () => [] } as unknown as FileCoordinatorPlanStore,
+    coordinator: {
+      recoverPendingWrites: async () => 0,
+      reviewProjectRecord: async (input: Parameters<Coordinator['reviewProjectRecord']>[0]) => {
+        reviewed = input
+        return { record: {}, awaitingOwnerReview: true }
+      },
+      plan: async () => { planCalls += 1; throw new Error('must not plan') }
+    } as unknown as Coordinator,
+    workerRunner: { recoverPendingWrites: async () => 0 } as unknown as WorkerRunner,
+    plannerFor: () => { throw new Error('unused') },
+    now: () => new Date(TEST_TIMESTAMP)
+  })
+
+  await runtime.activate()
+  assert.ok(handler)
+  assert.deepEqual(await handler(projectRecordSubmitted(), new AbortController().signal), {
+    status: 'retry', safeCode: 'owner_summary_review_required'
+  })
+  assert.equal(reviewed?.projectId, TEST_IDS.projectId)
+  assert.equal(reviewed?.projectRecordId, TEST_IDS.projectRecordId)
+  assert.equal(reviewed?.sourceInboxMessageId, 'ibx_Inbox0000003')
+  assert.equal(planCalls, 0)
+  await runtime.dispose()
+})
+
+test('B consumes a completion answer through project.transition when it is not a Task proposal answer', async () => {
+  let handler: Parameters<CollaborationBCNodePort['register']>[0] | undefined
+  let completion: Parameters<Coordinator['completeProjectFromAnswer']>[0] | undefined
+  const runtime = new BCRuntime({
+    node: {
+      register: (candidate) => { handler = candidate; return () => { handler = undefined } },
+      current: async () => ({ userId: TEST_IDS.userId, agentId: TEST_IDS.agentId, connected: true }),
+      execute: async () => { throw new Error('unused') },
+      wake: () => undefined
+    },
+    journal: { entries: async () => [] } as unknown as FileWorkerJournal,
+    coordinatorPlans: {
+      list: async () => [],
+      findByHumanRequestId: async () => undefined
+    } as unknown as FileCoordinatorPlanStore,
+    coordinator: {
+      recoverPendingWrites: async () => 0,
+      completeProjectFromAnswer: async (
+        input: Parameters<Coordinator['completeProjectFromAnswer']>[0]
+      ) => { completion = input; return { matched: true } }
+    } as unknown as Coordinator,
+    workerRunner: { recoverPendingWrites: async () => 0 } as unknown as WorkerRunner,
+    plannerFor: () => { throw new Error('unused') }
+  })
+
+  await runtime.activate()
+  assert.ok(handler)
+  assert.deepEqual(await handler(humanAnswerReceived('approve'), new AbortController().signal), { status: 'completed' })
+  assert.deepEqual(completion, {
+    projectId: TEST_IDS.projectId,
+    humanRequestId: TEST_IDS.humanRequestId,
+    requestRevision: 1,
+    decision: 'approve',
+    confirmationId: TEST_IDS.confirmationId
+  })
+  await runtime.dispose()
+})
+
 function taskOffer(): AgentInboxMessage {
   return {
     schemaVersion: 1,
@@ -403,6 +479,29 @@ function projectStarted(): AgentInboxMessage {
     createdAt: TEST_TIMESTAMP,
     payload: {
       protocolVersion: '1.0', type: 'project.started', projectId: TEST_IDS.projectId, revision: 1
+    }
+  }
+}
+
+function projectRecordSubmitted(): AgentInboxMessage {
+  return {
+    schemaVersion: 1,
+    type: 'inbox_message',
+    inboxMessageId: 'ibx_Inbox0000003',
+    recipientType: 'agent',
+    recipientAgentId: TEST_IDS.agentId,
+    sequence: 3,
+    status: 'pending',
+    disposition: 'active',
+    createdAt: TEST_LATER_TIMESTAMP,
+    payload: {
+      protocolVersion: '1.0',
+      type: 'project_record.submitted',
+      projectId: TEST_IDS.projectId,
+      projectRecordId: TEST_IDS.projectRecordId,
+      sourceTaskId: TEST_IDS.taskId,
+      sourceExecutionId: TEST_IDS.executionId,
+      revision: 1
     }
   }
 }

@@ -286,12 +286,11 @@ export class CollaborationRuntime {
     }))
     const connectionState = connection.state()
     const deviceCredentialAvailable = await this.options.packageSecrets.has('device-credential')
-    const localAgent = configured.settings
-      ? state.agents.find((agent) => (
-          agent.agentId === configured.settings!.agentId
-          && agent.lifecycleStatus === 'active'
-        ))
-      : undefined
+    const localAgentId = await connection.localAgentId()
+    const localAgent = state.agents.find((agent) => (
+      agent.agentId === localAgentId && agent.lifecycleStatus === 'active'
+    ))
+    this.localAgentIdentity = localAgent?.agentId
     return {
       revision: state.revision,
       connection: {

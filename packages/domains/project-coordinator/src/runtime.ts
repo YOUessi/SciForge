@@ -189,36 +189,59 @@ export class BCRuntime {
     try {
       if (payload.type === 'human.answer.received') {
         const match = await this.options.coordinatorPlans.findByHumanRequestId(payload.answer.humanRequestId)
-        if (!match) return { status: 'completed' }
-        if (match.record.plan.projectId !== projectId) {
-          throw new Error('Task proposal confirmation targets a different Project Plan.')
+        if (!match) {
+          const completion = await this.options.coordinator.completeProjectFromAnswer({
+            projectId,
+            humanRequestId: payload.answer.humanRequestId,
+            requestRevision: payload.answer.requestRevision,
+            decision: payload.answer.decision,
+            confirmationId: payload.answer.confirmationId
+          })
+          if (!completion.needsPlan) return { status: 'completed' }
+        } else {
+          if (match.record.plan.projectId !== projectId) {
+            throw new Error('Task proposal confirmation targets a different Project Plan.')
+          }
+          if (payload.answer.decision === null) {
+            throw new Error('Task proposal confirmation requires an explicit approve or reject decision.')
+          }
+          const persisted = await this.options.coordinatorPlans.recordAnswer(
+            payload.answer.humanRequestId,
+            { decision: payload.answer.decision, confirmationId: payload.answer.confirmationId },
+            this.now().toISOString()
+          )
+          const action = persisted.record.taskActions[persisted.taskIndex]!
+          if (action.state === 'rejected' || action.state === 'created') return { status: 'completed' }
+          if (action.state !== 'approved' || !action.confirmationId) {
+            throw new Error('Approved Task proposal confirmation was not durably recorded.')
+          }
+          const proposal = persisted.record.plan.tasks[persisted.taskIndex]!
+          const [created] = await this.options.coordinator.createTasks(projectId, [{
+            ...proposal,
+            confirmationId: action.confirmationId
+          }])
+          if (!created) throw new Error('A did not return the created Task.')
+          await this.options.coordinatorPlans.recordCreatedTask(
+            persisted.record.sourceInboxMessageId,
+            persisted.taskIndex,
+            created.taskId,
+            this.now().toISOString()
+          )
+          return { status: 'completed' }
         }
-        if (payload.answer.decision === null) {
-          throw new Error('Task proposal confirmation requires an explicit approve or reject decision.')
+      }
+
+      if (payload.type === 'project_record.submitted') {
+        const review = await this.options.coordinator.reviewProjectRecord({
+          projectId,
+          projectRecordId: payload.projectRecordId,
+          sourceInboxMessageId: message.inboxMessageId,
+          expiresAt: new Date(this.now().getTime() + this.confirmationTtlMs).toISOString()
+        })
+        if (review.awaitingOwnerReview) {
+          return { status: 'retry', safeCode: 'owner_summary_review_required' }
         }
-        const persisted = await this.options.coordinatorPlans.recordAnswer(
-          payload.answer.humanRequestId,
-          { decision: payload.answer.decision, confirmationId: payload.answer.confirmationId },
-          this.now().toISOString()
-        )
-        const action = persisted.record.taskActions[persisted.taskIndex]!
-        if (action.state === 'rejected' || action.state === 'created') return { status: 'completed' }
-        if (action.state !== 'approved' || !action.confirmationId) {
-          throw new Error('Approved Task proposal confirmation was not durably recorded.')
-        }
-        const proposal = persisted.record.plan.tasks[persisted.taskIndex]!
-        const [created] = await this.options.coordinator.createTasks(projectId, [{
-          ...proposal,
-          confirmationId: action.confirmationId
-        }])
-        if (!created) throw new Error('A did not return the created Task.')
-        await this.options.coordinatorPlans.recordCreatedTask(
-          persisted.record.sourceInboxMessageId,
-          persisted.taskIndex,
-          created.taskId,
-          this.now().toISOString()
-        )
-        return { status: 'completed' }
+        if (!review.needsPlan) return { status: 'completed' }
       }
 
       let record = await this.options.coordinatorPlans.get(message.inboxMessageId)

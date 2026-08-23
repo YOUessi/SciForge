@@ -4,6 +4,7 @@ import test from 'node:test'
 import type { RestRequest } from '@sciforge/collaboration-contracts'
 import {
   TEST_IDS,
+  TEST_HASH,
   agentInboxMessageFixture,
   taskFixture
 } from '@sciforge/collaboration-contracts/testing'
@@ -70,6 +71,51 @@ test('B/C port rejects valid A commands outside the exact B allowlist at runtime
     type: 'project.get', projectId: TEST_IDS.projectId
   } as never), /unauthorized B cloud command/u)
   assert.equal(executions, 0)
+})
+
+test('B/C port admits only the formal A commands required for Project finalization', async () => {
+  const executed: RestRequest[] = []
+  const port = new CollaborationBCNodePortImpl({
+    current: async () => ({
+      userId: TEST_IDS.userId,
+      agentId: TEST_IDS.agentId,
+      connected: true
+    }),
+    execute: async (request) => {
+      executed.push(structuredClone(request))
+      return {
+        protocolVersion: '1.0', requestId: request.requestId,
+        type: 'rest.entity', entity: taskFixture
+      }
+    },
+    wake: () => undefined,
+    registrationChanged: () => undefined
+  })
+
+  await port.execute({
+    protocolVersion: '1.0', requestId: TEST_IDS.requestId,
+    type: 'project_record.submit', idempotencyKey: 'idem_summary_submit_01',
+    projectId: TEST_IDS.projectId, sourceTaskId: null, sourceExecutionId: null,
+    sourceRevision: 1, kind: 'summary', body: 'All accepted Task results satisfy the Project goal.',
+    resourceRefIds: []
+  })
+  await port.execute({
+    protocolVersion: '1.0', requestId: TEST_IDS.requestId,
+    type: 'project_record.accept', idempotencyKey: 'idem_summary_accept_01',
+    projectRecordId: TEST_IDS.projectRecordId, expectedRevision: 1, decision: 'accepted'
+  })
+  await port.execute({
+    protocolVersion: '1.0', requestId: TEST_IDS.requestId,
+    type: 'project.transition', idempotencyKey: 'idem_project_complete_01',
+    projectId: TEST_IDS.projectId, expectedRevision: 1, status: 'completed',
+    finalRecordDigest: TEST_HASH, confirmationId: TEST_IDS.confirmationId
+  })
+
+  assert.deepEqual(executed.map((request) => request.type), [
+    'project_record.submit',
+    'project_record.accept',
+    'project.transition'
+  ])
 })
 
 function createPort(registrationChanged: (enabled: boolean) => void = () => undefined) {

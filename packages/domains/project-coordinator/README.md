@@ -26,3 +26,17 @@ idempotency receipt, rather than B-side inference, resolves the outcome.
 
 Task proposal confirmation calls `human.needed.create` with the digest produced by
 `@sciforge/collaboration-contracts`. This package does not copy A Server hashing logic.
+
+For Project finalization, B reviews the automatic `task_result` ProjectRecord against
+the fenced Task and its complete criterion-ID set. Once every Task has an accepted
+result, B submits one deterministic `summary` record and keeps its Inbox event
+unacknowledged until the Owner formally accepts that summary. B then requests the
+Owner's `project.complete` confirmation and consumes that one-time confirmation
+through `project.transition(completed)`. The Coordinator Agent never exercises Owner
+record-review authority. A rejected result or completion request returns to the normal
+Coordinator planning path.
+
+The completion confirmation binds a B-owned SHA-256 commitment. Its UTF-8 bytes are
+the LF-joined values `SCIFORGE-PROJECT-COMPLETION-V1`, `projectId`,
+`projectRecordId`, and the accepted summary body. A treats this digest as the opaque
+action value it approves and later consumes; B does not copy an A Server digest.

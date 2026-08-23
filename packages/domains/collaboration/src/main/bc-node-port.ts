@@ -19,6 +19,9 @@ type BCCloudRequestType =
   | 'resource.create'
   | 'resource.get'
   | 'human.needed.create'
+  | 'project_record.submit'
+  | 'project_record.accept'
+  | 'project.transition'
 
 const BC_CLOUD_REQUEST_TYPES = new Set<BCCloudRequestType>([
   'project.coordination_view.get',
@@ -30,7 +33,10 @@ const BC_CLOUD_REQUEST_TYPES = new Set<BCCloudRequestType>([
   'task.progress.report',
   'resource.create',
   'resource.get',
-  'human.needed.create'
+  'human.needed.create',
+  'project_record.submit',
+  'project_record.accept',
+  'project.transition'
 ])
 
 export type CollaborationBCCloudRequest = Extract<RestRequest, { type: BCCloudRequestType }>

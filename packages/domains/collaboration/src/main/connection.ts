@@ -169,7 +169,19 @@ export class CollaborationConnection {
 
   async localAgentId(): Promise<string | undefined> {
     const configured = await this.options.settings.read()
-    return configured.settings?.agentId
+    const settings = configured.settings
+    if (!settings) return undefined
+    if (settings.agentId) return settings.agentId
+    if (!settings.deviceId) return undefined
+
+    const candidates = this.options.store.snapshot().agents.filter((agent) => (
+      agent.deviceId === settings.deviceId && agent.lifecycleStatus === 'active'
+    ))
+    if (candidates.length !== 1) return undefined
+
+    const agentId = candidates[0]!.agentId
+    await this.options.settings.rememberAgent(agentId)
+    return agentId
   }
 
   async acceptAgentRevocation(agentId: string, occurredAt: string): Promise<void> {

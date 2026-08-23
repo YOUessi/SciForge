@@ -1,7 +1,9 @@
 import type {
   HumanNeeded,
+  Project,
   ProjectCapabilityDirectory,
   ProjectCoordinationView,
+  ProjectRecord,
   Task,
   WorkerRequirement
 } from '@sciforge/collaboration-contracts'
@@ -10,6 +12,8 @@ import {
   execute,
   expectCapabilityDirectory,
   expectCoordinationView,
+  expectProject,
+  expectProjectRecord,
   loadTask,
   operationKey,
   operationRequestId,
@@ -18,6 +22,13 @@ import {
 import { assertCloudSafeText } from './cloud-safety.js'
 import { FileWorkerJournal } from './journal.js'
 import { DurableAOutbox } from './outbox.js'
+import {
+  allTaskResultsAccepted,
+  buildProjectFinalSummary,
+  computeProjectCompletionDigest,
+  projectReadyForCompletion,
+  validateTaskResultRecord
+} from './project-completion.js'
 import type { ACloudPort, BCloudRequest, CPrincipalPort } from './ports.js'
 
 export type TaskProposal = Readonly<{
@@ -66,7 +77,10 @@ export class Coordinator {
       if (
         request.type !== 'task.create' &&
         request.type !== 'task.retry' &&
-        request.type !== 'human.needed.create'
+        request.type !== 'human.needed.create' &&
+        request.type !== 'project_record.submit' &&
+        request.type !== 'project_record.accept' &&
+        request.type !== 'project.transition'
       ) continue
       await this.outbox.replay(entry.idempotencyKey, {})
       recovered += 1
@@ -226,6 +240,182 @@ export class Coordinator {
       throw new Error('Only a failed Task may use the manual-recovery retry path.')
     }
     return this.retryTask(task, task.assigneeAgentId)
+  }
+
+  async reviewProjectRecord(input: Readonly<{
+    projectId: string
+    projectRecordId: string
+    sourceInboxMessageId: string
+    expiresAt: string
+  }>): Promise<Readonly<{
+    record: ProjectRecord
+    completionRequest?: HumanNeeded
+    needsPlan?: boolean
+    awaitingOwnerReview?: boolean
+  }>> {
+    const actor = await this.principal.current()
+    let { view } = await this.context(input.projectId)
+    assertCoordinator(view, actor.agentId)
+    let record = requiredProjectRecord(view, input.projectRecordId)
+
+    if (record.kind === 'task_result') {
+      const accepted = validateTaskResultRecord(view, record)
+      if (record.status === 'proposed') {
+        record = await this.acceptProjectRecord(record, accepted ? 'accepted' : 'rejected')
+        ;({ view } = await this.context(input.projectId))
+      }
+      if (record.status === 'rejected') return { record, needsPlan: true }
+      if (record.status !== 'accepted' || !allTaskResultsAccepted(view)) return { record }
+      if (view.project.status !== 'active') {
+        throw new Error('Project finalization waits until the Project is active.')
+      }
+      const summaryBody = buildProjectFinalSummary(view)
+      const existingSummary = view.records.find((candidate) => (
+        candidate.kind === 'summary' && candidate.authorAgentId === actor.agentId &&
+        candidate.body === summaryBody && candidate.status !== 'rejected' && candidate.status !== 'superseded'
+      ))
+      if (existingSummary) return { record: existingSummary }
+      const summary = await this.submitProjectSummary(view, summaryBody, actor.agentId)
+      return { record: summary }
+    }
+
+    if (record.kind !== 'summary') return { record }
+    if (!allTaskResultsAccepted(view)) {
+      return { record, needsPlan: true }
+    }
+    if (view.project.status !== 'active') {
+      throw new Error('Project finalization waits until the Project is active.')
+    }
+    const expectedSummary = buildProjectFinalSummary(view)
+    if (record.authorAgentId !== actor.agentId || record.body !== expectedSummary) {
+      return { record }
+    }
+    if (record.status === 'proposed') return { record, awaitingOwnerReview: true }
+    if (record.status !== 'accepted') return { record }
+    const finalRecordDigest = computeProjectCompletionDigest(record)
+    const existingRequest = view.humanRequests.find((request) => (
+      request.sourceKind === 'coordinator' && request.requestedByAgentId === actor.agentId &&
+      request.confirmableAction?.kind === 'project.complete' &&
+      request.confirmableAction.finalRecordDigest === finalRecordDigest &&
+      (request.status === 'pending' || request.status === 'answered')
+    ))
+    if (existingRequest) return { record, completionRequest: existingRequest }
+    const priorAttempts = view.humanRequests.filter((request) => (
+      request.sourceKind === 'coordinator' && request.requestedByAgentId === actor.agentId &&
+      request.confirmableAction?.kind === 'project.complete' &&
+      request.confirmableAction.finalRecordDigest === finalRecordDigest
+    )).length
+    const cloudKey = operationKey(
+      `project-completion-confirmation:${input.sourceInboxMessageId}:${record.projectRecordId}:${finalRecordDigest}:${priorAttempts}`
+    )
+    const response = await this.outbox.sendOnce(cloudKey, {}, () => ({
+      protocolVersion: '1.0', requestId: operationRequestId(cloudKey), idempotencyKey: cloudKey,
+      type: 'human.needed.create', projectId: input.projectId, sourceKind: 'coordinator',
+      sourceInboxMessageId: input.sourceInboxMessageId, targetUserId: view.project.ownerUserId,
+      requiredAssurance: 'verified', expiresAt: input.expiresAt,
+      prompt: `Approve completion of Project "${view.project.displayName}" using accepted summary ${record.projectRecordId}?`,
+      confirmableAction: { kind: 'project.complete', projectId: input.projectId, finalRecordDigest }
+    }))
+    if (response.type !== 'rest.entity' || response.entity.type !== 'human_needed') {
+      throw new Error('A returned an unexpected Project completion HumanNeeded response.')
+    }
+    return { record, completionRequest: response.entity }
+  }
+
+  async completeProjectFromAnswer(input: Readonly<{
+    projectId: string
+    humanRequestId: string
+    requestRevision: number
+    decision: 'approve' | 'reject' | null
+    confirmationId: string | null
+  }>): Promise<Readonly<{
+    matched: boolean
+    needsPlan?: boolean
+    project?: Project
+  }>> {
+    const actor = await this.principal.current()
+    const { view } = await this.context(input.projectId)
+    assertCoordinator(view, actor.agentId)
+    const request = view.humanRequests.find((candidate) => candidate.humanRequestId === input.humanRequestId)
+    if (!request || request.confirmableAction?.kind !== 'project.complete') return { matched: false }
+    const action = request.confirmableAction
+    if (request.requestedByAgentId !== actor.agentId || request.status !== 'answered' ||
+        request.revision !== input.requestRevision + 1) {
+      throw new Error('Project completion answer does not match the authoritative HumanNeeded request.')
+    }
+    if (input.decision === 'reject') return { matched: true, needsPlan: true }
+    if (input.decision !== 'approve' || !input.confirmationId) {
+      throw new Error('Project completion requires an approved one-time confirmation.')
+    }
+    if (view.project.status === 'completed') return { matched: true, project: view.project }
+    if (view.project.status !== 'active') {
+      throw new Error('Project completion waits until the Project is active.')
+    }
+    if (!projectReadyForCompletion(view)) {
+      throw new Error('Project completion fence failed because accepted Task results are incomplete.')
+    }
+    const summary = view.records.find((record) => (
+      record.kind === 'summary' && record.status === 'accepted' &&
+      computeProjectCompletionDigest(record) === action.finalRecordDigest
+    ))
+    if (!summary || summary.body !== buildProjectFinalSummary(view)) {
+      throw new Error('Project completion confirmation targets a stale final summary.')
+    }
+    const cloudKey = operationKey(
+      `project-complete:${input.projectId}:${input.confirmationId}:${action.finalRecordDigest}`
+    )
+    const project = expectProject(await this.outbox.sendOnce(cloudKey, {}, () => ({
+      protocolVersion: '1.0', requestId: operationRequestId(cloudKey), idempotencyKey: cloudKey,
+      type: 'project.transition', projectId: input.projectId,
+      expectedRevision: view.projectRevision, status: 'completed',
+      finalRecordDigest: action.finalRecordDigest,
+      confirmationId: input.confirmationId!
+    })))
+    return { matched: true, project }
+  }
+
+  private async acceptProjectRecord(
+    record: ProjectRecord,
+    decision: 'accepted' | 'rejected'
+  ): Promise<ProjectRecord> {
+    const cloudKey = operationKey(
+      `project-record-review:${record.projectRecordId}:${record.revision}:${decision}`
+    )
+    return expectProjectRecord(await this.outbox.sendOnce(cloudKey, {}, () => ({
+      protocolVersion: '1.0', requestId: operationRequestId(cloudKey), idempotencyKey: cloudKey,
+      type: 'project_record.accept', projectRecordId: record.projectRecordId,
+      expectedRevision: record.revision, decision
+    })))
+  }
+
+  private async submitProjectSummary(
+    view: ProjectCoordinationView,
+    body: string,
+    agentId: string
+  ): Promise<ProjectRecord> {
+    assertCloudSafeText(body)
+    const resultRecordIds = view.tasks.map((task) => task.resultProjectRecordId).sort().join(':')
+    const cloudKey = operationKey(
+      `project-final-summary:${view.projectId}:${agentId}:${resultRecordIds}:${body}`
+    )
+    return expectProjectRecord(await this.outbox.sendOnce(cloudKey, {}, () => ({
+      protocolVersion: '1.0', requestId: operationRequestId(cloudKey), idempotencyKey: cloudKey,
+      type: 'project_record.submit', projectId: view.projectId,
+      sourceTaskId: null, sourceExecutionId: null, sourceRevision: view.projectRevision,
+      kind: 'summary', body, resourceRefIds: []
+    })))
+  }
+}
+
+function requiredProjectRecord(view: ProjectCoordinationView, projectRecordId: string): ProjectRecord {
+  const record = view.records.find((candidate) => candidate.projectRecordId === projectRecordId)
+  if (!record) throw new Error('Submitted ProjectRecord is absent from the A coordination view.')
+  return record
+}
+
+function assertCoordinator(view: ProjectCoordinationView, agentId: string): void {
+  if (view.project.coordinatorAgentId !== agentId) {
+    throw new Error('Current C Principal is not the Project Coordinator.')
   }
 }
 
