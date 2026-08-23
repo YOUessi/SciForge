@@ -14,8 +14,12 @@ import {
 } from '@sciforge/domain-collaboration/bc-node-port'
 import {
   PROJECT_COORDINATOR_CAPABILITY_IDS,
+  coordinatorTaskRetryInputSchema,
+  coordinatorTaskRetryOutputSchema,
   projectCoordinatorStatusReadInputSchema,
-  projectCoordinatorStatusSchema
+  projectCoordinatorStatusSchema,
+  workerManualRecoveryFailInputSchema,
+  workerManualRecoveryFailOutputSchema
 } from './contract.js'
 import { parseAgentRunResult } from './agent-result.js'
 import { Coordinator } from './coordinator.js'
@@ -51,13 +55,16 @@ export type ProjectCoordinatorCapabilityOptions = Readonly<{
   description: string
   audiences: readonly ('ui' | 'agent' | 'system')[]
   scope: 'global'
-  effect: 'read'
-  approval: 'none'
-  concurrency: Readonly<{ revision: 'none'; idempotency: 'none' }>
+  effect: 'read' | 'external-write'
+  approval: 'none' | 'confirmation'
+  concurrency: Readonly<{ revision: 'none'; idempotency: 'none' | 'required' }>
   tags: readonly string[]
   inputSchema: z.ZodType
   outputSchema: z.ZodType
-  handler: () => Promise<Readonly<{ output: unknown }>>
+  handler: (
+    input: unknown,
+    context: Readonly<{ assertPrincipalCurrent(): void }>
+  ) => Promise<Readonly<{ output: unknown }>>
 }>
 
 export type ProjectCoordinatorCapabilityFactory<CapabilityDefinition = unknown> = Readonly<{
@@ -151,7 +158,7 @@ export function createDomainMainEntry<CapabilityDefinition = unknown>(
 
 export function createProjectCoordinatorCapabilityFactory<CapabilityDefinition>(options: Readonly<{
   defineCapability(options: ProjectCoordinatorCapabilityOptions): CapabilityDefinition
-  getRuntime(): Pick<BCRuntime, 'status'>
+  getRuntime(): Pick<BCRuntime, 'status' | 'failManualRecovery' | 'retryFailedTask'>
 }>): ProjectCoordinatorCapabilityFactory<CapabilityDefinition> {
   return Object.freeze({
     moduleId: PROJECT_COORDINATOR_DOMAIN_MODULE_ID,
@@ -161,21 +168,79 @@ export function createProjectCoordinatorCapabilityFactory<CapabilityDefinition>(
       directTransportPrefixes: Object.freeze([]) as readonly [],
       allowedDirectTransports: Object.freeze([]) as readonly []
     }),
-    createDefinitions: () => [options.defineCapability({
-      id: PROJECT_COORDINATOR_CAPABILITY_IDS.statusRead,
-      version: '1.0.0',
-      title: 'Inspect B Runtime',
-      description: 'Reads Coordinator and Worker recovery state.',
-      audiences: ['ui', 'agent', 'system'],
-      scope: 'global',
-      effect: 'read',
-      approval: 'none',
-      concurrency: { revision: 'none', idempotency: 'none' },
-      tags: ['project', 'coordinator', 'worker'],
-      inputSchema: projectCoordinatorStatusReadInputSchema,
-      outputSchema: projectCoordinatorStatusSchema,
-      handler: async () => ({ output: await options.getRuntime().status() })
-    })]
+    createDefinitions: () => [
+      options.defineCapability({
+        id: PROJECT_COORDINATOR_CAPABILITY_IDS.statusRead,
+        version: '1.0.0',
+        title: 'Inspect B Runtime',
+        description: 'Reads Coordinator and Worker recovery state.',
+        audiences: ['ui', 'agent', 'system'],
+        scope: 'global',
+        effect: 'read',
+        approval: 'none',
+        concurrency: { revision: 'none', idempotency: 'none' },
+        tags: ['project', 'coordinator', 'worker'],
+        inputSchema: projectCoordinatorStatusReadInputSchema,
+        outputSchema: projectCoordinatorStatusSchema,
+        handler: async () => ({ output: await options.getRuntime().status() })
+      }),
+      options.defineCapability({
+        id: PROJECT_COORDINATOR_CAPABILITY_IDS.failManualRecovery,
+        version: '1.0.0',
+        title: 'Resolve Unknown Worker Execution as Failed',
+        description: 'After explicit confirmation, fences and fails one manual-recovery Worker execution without rerunning it.',
+        audiences: ['agent', 'system'],
+        scope: 'global',
+        effect: 'external-write',
+        approval: 'confirmation',
+        concurrency: { revision: 'none', idempotency: 'required' },
+        tags: ['project', 'worker', 'recovery'],
+        inputSchema: workerManualRecoveryFailInputSchema,
+        outputSchema: workerManualRecoveryFailOutputSchema,
+        handler: async (rawInput, context) => {
+          const input = workerManualRecoveryFailInputSchema.parse(rawInput)
+          context.assertPrincipalCurrent()
+          const task = await options.getRuntime().failManualRecovery(input)
+          return {
+            output: workerManualRecoveryFailOutputSchema.parse({
+              taskId: task.taskId,
+              executionId: task.executionId,
+              status: task.status,
+              revision: task.revision
+            })
+          }
+        }
+      }),
+      options.defineCapability({
+        id: PROJECT_COORDINATOR_CAPABILITY_IDS.retryTask,
+        version: '1.0.0',
+        title: 'Retry Failed Task on Current Worker',
+        description: 'After explicit confirmation, retries one failed Task on its current assignee with a new A execution fence.',
+        audiences: ['agent', 'system'],
+        scope: 'global',
+        effect: 'external-write',
+        approval: 'confirmation',
+        concurrency: { revision: 'none', idempotency: 'required' },
+        tags: ['project', 'coordinator', 'retry'],
+        inputSchema: coordinatorTaskRetryInputSchema,
+        outputSchema: coordinatorTaskRetryOutputSchema,
+        handler: async (rawInput, context) => {
+          const input = coordinatorTaskRetryInputSchema.parse(rawInput)
+          context.assertPrincipalCurrent()
+          const task = await options.getRuntime().retryFailedTask(input)
+          return {
+            output: coordinatorTaskRetryOutputSchema.parse({
+              taskId: task.taskId,
+              previousExecutionId: input.executionId,
+              executionId: task.executionId,
+              assigneeAgentId: task.assigneeAgentId,
+              status: task.status,
+              revision: task.revision
+            })
+          }
+        }
+      })
+    ]
   })
 }
 

@@ -216,6 +216,17 @@ export class Coordinator {
     }
     return response.entity
   }
+
+  async retryFailedTask(taskId: string, executionId: string): Promise<Task> {
+    const task = await loadTask(this.cloud, taskId)
+    if (task.executionId !== executionId) {
+      throw new Error('Task retry execution fence is stale.')
+    }
+    if (task.status !== 'failed') {
+      throw new Error('Only a failed Task may use the manual-recovery retry path.')
+    }
+    return this.retryTask(task, task.assigneeAgentId)
+  }
 }
 
 function assertEligible(

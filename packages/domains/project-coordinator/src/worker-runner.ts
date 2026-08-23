@@ -13,7 +13,7 @@ import {
   requestId
 } from './cloud.js'
 import { assertAResourceRefId, assertCloudSafeText } from './cloud-safety.js'
-import { assertExecutionFence } from './execution-fence.js'
+import { assertExecutionFence, assertExecutionIdentity } from './execution-fence.js'
 import { FileWorkerJournal, type WorkerJournalEntry } from './journal.js'
 import { WorkerLocks } from './locks.js'
 import { DurableAOutbox } from './outbox.js'
@@ -106,6 +106,71 @@ export class WorkerRunner {
       throw new Error('A returned an unexpected human.needed.create response.')
     }
     return response.entity
+  }
+
+  async failManualRecovery(
+    taskId: string,
+    executionId: string,
+    journalUpdatedAt: string
+  ): Promise<Task> {
+    return this.locks.run(taskId, executionId, async () => {
+      const principal = await this.options.principal.current()
+      let entry = await this.options.journal.get(taskId, executionId)
+      if (!entry) throw new Error('Worker recovery journal entry was not found.')
+
+      if (entry.phase === 'failed') {
+        const task = await this.loadTask(taskId)
+        assertExecutionIdentity(task, { taskId, executionId, agentId: principal.agentId })
+        if (task.status !== 'failed') {
+          throw new Error('Worker journal and A Task terminal state disagree.')
+        }
+        return task
+      }
+
+      const cloudKey = operationKey(`a-manual-recovery-failed:${taskId}:${executionId}`)
+      if (entry.phase === 'terminal_queued' && entry.terminalStatus === 'failed') {
+        if (entry.pendingCloudKey !== cloudKey) {
+          throw new Error('Worker recovery terminal write has an unexpected durable operation key.')
+        }
+        const response = await this.outbox.replay(cloudKey, assigneeFence(principal.agentId))
+        const task = expectTask(response, 'manual recovery failure')
+        await this.options.journal.save({ ...entry, phase: 'failed', updatedAt: this.timestamp() })
+        return task
+      }
+
+      if (entry.phase !== 'manual_recovery') {
+        throw new Error('Only a manual-recovery Worker execution may be resolved as failed.')
+      }
+      if (entry.updatedAt !== journalUpdatedAt) {
+        throw new Error('Worker recovery journal changed after it was inspected.')
+      }
+
+      const task = await this.fencedTask(taskId, executionId, principal.agentId)
+      const command = {
+        protocolVersion: '1.0' as const,
+        requestId: operationRequestId(cloudKey),
+        idempotencyKey: cloudKey,
+        type: 'task.transition' as const,
+        taskId,
+        executionId,
+        expectedRevision: task.revision,
+        status: 'failed' as const,
+        safeFailureCode: 'agent.runtime_completion_unknown',
+        safeFailureSummary: 'The Agent Runtime process ended after start was persisted; completion could not be verified.'
+      }
+      entry = {
+        ...entry,
+        phase: 'terminal_queued',
+        terminalStatus: 'failed',
+        pendingCloudKey: cloudKey,
+        updatedAt: this.timestamp()
+      }
+      await this.options.journal.saveAndEnqueue(entry, { idempotencyKey: cloudKey, request: command })
+      const response = await this.outbox.replay(cloudKey, assigneeFence(principal.agentId))
+      const failed = expectTask(response, 'manual recovery failure')
+      await this.options.journal.save({ ...entry, phase: 'failed', updatedAt: this.timestamp() })
+      return failed
+    })
   }
 
   private async runLocked(taskId: string, executionId: string, signal?: AbortSignal): Promise<void> {
@@ -438,4 +503,11 @@ function assigneeFence(agentId: string) {
 
 function throwIfAborted(signal?: AbortSignal): void {
   if (signal?.aborted) throw signal.reason ?? new Error('Worker execution was aborted.')
+}
+
+function expectTask(response: Awaited<ReturnType<ACloudPort['execute']>>, operation: string): Task {
+  if (response.type !== 'rest.entity' || response.entity.type !== 'task') {
+    throw new Error(`A returned an unexpected ${operation} response.`)
+  }
+  return response.entity
 }

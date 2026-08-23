@@ -3,7 +3,7 @@ import { mkdtemp } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
-import type { ResourceRef, RestResponse } from '@sciforge/collaboration-contracts'
+import type { ResourceRef, RestResponse, Task } from '@sciforge/collaboration-contracts'
 import { FileWorkerJournal } from './journal.js'
 import { WorkerRunner, ManualRecoveryRequiredError } from './worker-runner.js'
 import { taskFixture } from './test-fixtures.js'
@@ -57,6 +57,76 @@ test('recovery never retries an upload whose outcome is unknown', async () => {
   })
   const runner = new WorkerRunner(fixture.options)
   await assert.rejects(runner.run('tsk_123456789012', 'exe_123456789012'), ManualRecoveryRequiredError)
+  assert.deepEqual(fixture.counts(), { agentRuns: 0, uploads: 0 })
+})
+
+test('confirmed manual recovery fails the exact execution once without rerunning AgentRuntime', async () => {
+  const journal = new FileWorkerJournal(join(await mkdtemp(join(tmpdir(), 'b-runner-')), 'state.json'))
+  const inspectedAt = '2026-08-23T10:28:34.289Z'
+  let task = taskFixture({ status: 'running', revision: 4 })
+  await journal.save({
+    taskId: task.taskId,
+    executionId: task.executionId,
+    phase: 'manual_recovery',
+    updatedAt: inspectedAt,
+    recoveryReason: 'Agent start was persisted but completion is unknown; automatic rerun is forbidden.'
+  })
+  const calls: BCloudRequest[] = []
+  let agentRuns = 0
+  const runner = new WorkerRunner({
+    journal,
+    cloud: {
+      execute: async (request) => {
+        calls.push(structuredClone(request))
+        assert.equal(request.type, 'task.transition')
+        if (request.type !== 'task.transition') throw new Error('Expected failed transition.')
+        task = taskFixture({ status: 'failed', revision: request.expectedRevision + 1 })
+        return entityResponse(request.requestId, task)
+      }
+    },
+    principal: { current: async () => ({ userId: task.assigneeUserId, agentId: task.assigneeAgentId }) },
+    contentSpace: {
+      materialize: async () => { throw new Error('unused') },
+      agentDownload: async () => { throw new Error('unused') },
+      agentUploadNew: async () => { throw new Error('unused') }
+    },
+    agentRuntime: { run: async () => { agentRuns += 1; throw new Error('must not run') } },
+    loadTask: async () => task
+  })
+
+  const failed = await runner.failManualRecovery(task.taskId, task.executionId, inspectedAt)
+  await runner.failManualRecovery(task.taskId, task.executionId, inspectedAt)
+
+  assert.equal(failed.status, 'failed')
+  assert.equal(agentRuns, 0)
+  assert.equal(calls.length, 1)
+  const request = calls[0]
+  assert.equal(request?.type, 'task.transition')
+  if (request?.type !== 'task.transition') throw new Error('Missing failed transition.')
+  assert.equal(request.executionId, task.executionId)
+  assert.equal(request.expectedRevision, 4)
+  assert.equal(request.status, 'failed')
+  assert.equal(request.safeFailureCode, 'agent.runtime_completion_unknown')
+  assert.equal((await journal.get(task.taskId, task.executionId))?.phase, 'failed')
+  assert.equal(await journal.pendingCount(), 0)
+})
+
+test('manual recovery refuses a journal state changed after operator inspection', async () => {
+  const journal = new FileWorkerJournal(join(await mkdtemp(join(tmpdir(), 'b-runner-')), 'state.json'))
+  const task = taskFixture({ status: 'running', revision: 4 })
+  await journal.save({
+    taskId: task.taskId,
+    executionId: task.executionId,
+    phase: 'manual_recovery',
+    updatedAt: '2026-08-23T10:28:35.000Z'
+  })
+  const fixture = dependencies(journal)
+  const runner = new WorkerRunner({ ...fixture.options, loadTask: async () => task })
+
+  await assert.rejects(
+    runner.failManualRecovery(task.taskId, task.executionId, '2026-08-23T10:28:34.289Z'),
+    /journal changed after it was inspected/u
+  )
   assert.deepEqual(fixture.counts(), { agentRuns: 0, uploads: 0 })
 })
 
@@ -304,7 +374,7 @@ function resourceFixture(
   }
 }
 
-function entityResponse(requestId: string, entity: ResourceRef): RestResponse {
+function entityResponse(requestId: string, entity: ResourceRef | Task): RestResponse {
   return { protocolVersion: '1.0', type: 'rest.entity', requestId, entity }
 }
 

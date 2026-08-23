@@ -1,5 +1,5 @@
 import { setTimeout as delay } from 'node:timers/promises'
-import type { AgentInboxMessage } from '@sciforge/collaboration-contracts'
+import type { AgentInboxMessage, Task } from '@sciforge/collaboration-contracts'
 import type {
   BCInboxOutcome,
   CollaborationBCNodePort
@@ -126,6 +126,25 @@ export class BCRuntime {
       )).length,
       pendingCoordinatorPlans: plans.filter((plan) => plan.state !== 'completed').length
     }
+  }
+
+  async failManualRecovery(input: Readonly<{
+    taskId: string
+    executionId: string
+    journalUpdatedAt: string
+  }>): Promise<Task> {
+    return this.options.workerRunner.failManualRecovery(
+      input.taskId,
+      input.executionId,
+      input.journalUpdatedAt
+    )
+  }
+
+  async retryFailedTask(input: Readonly<{
+    taskId: string
+    executionId: string
+  }>): Promise<Task> {
+    return this.options.coordinator.retryFailedTask(input.taskId, input.executionId)
   }
 
   private enqueue(message: AgentInboxMessage, signal: AbortSignal): Promise<BCInboxOutcome> {

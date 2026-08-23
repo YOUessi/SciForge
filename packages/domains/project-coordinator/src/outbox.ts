@@ -65,9 +65,11 @@ export class DurableAOutbox {
         } else {
           assertExecutionFence(task, fence)
         }
-      } else {
+      } else if (request.type !== 'task.retry') {
         assertTaskExecution(task, { taskId: request.taskId, executionId: request.executionId })
       }
+      // A successful retry changes executionId before B can observe the response. The exact
+      // durable request must reach A again so its actor-scoped idempotency receipt can resolve it.
     }
     const response = await this.cloud.execute(request)
     if (response.type === 'rest.error') throw new Error(`${response.error.code}: ${response.error.message}`)

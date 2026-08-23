@@ -94,3 +94,35 @@ test('an accepted terminal write may replay only its exact durable payload', asy
   await outbox.replay(request.idempotencyKey, { enforceAssignee: true, agentId: 'agt_123456789012' })
   assert.deepEqual(sent, [request])
 })
+
+test('an accepted retry may replay its exact durable payload after A changes executionId', async () => {
+  const store = new FileWorkerJournal(join(await mkdtemp(join(tmpdir(), 'b-outbox-')), 'state.json'))
+  const request = {
+    protocolVersion: '1.0', requestId: 'req_retry_replay_000001', idempotencyKey: 'idem-retry-replay',
+    type: 'task.retry', taskId: 'tsk_123456789012', executionId: 'exe_123456789012',
+    assigneeAgentId: 'agt_123456789012', expectedRevision: 5
+  } as const
+  const sent: BCloudRequest[] = []
+  const retried = taskFixture({
+    status: 'offered',
+    revision: 6,
+    executionId: 'exe_Retried000001'
+  })
+  const outbox = new DurableAOutbox(store, {
+    execute: async (command) => {
+      sent.push(command)
+      return {
+        protocolVersion: '1.0',
+        type: 'rest.entity',
+        requestId: command.requestId,
+        entity: retried
+      }
+    }
+  }, async () => retried)
+  await store.enqueue({ idempotencyKey: request.idempotencyKey, request })
+
+  await outbox.replay(request.idempotencyKey, {})
+
+  assert.deepEqual(sent, [request])
+  assert.equal(await store.pendingCount(), 0)
+})

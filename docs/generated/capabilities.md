@@ -4,7 +4,7 @@
 
 Authoritative source: `src/main/modules/index.ts`
 
-Registered actions: **236**
+Registered actions: **239**
 
 | Action ID | Version | Audiences | Effect | Approval | Scope |
 | --- | --- | --- | --- | --- | --- |
@@ -168,6 +168,9 @@ Registered actions: **236**
 | `project-dag.goal.save` | 1.0.0 | ui, agent, system | compute | none | workspace |
 | `project-dag.update` | 1.0.0 | ui, agent, system | compute | none | workspace |
 | `project-dag.view` | 1.0.0 | ui, agent, system | read | none | workspace |
+| `project.coordinator.status.read` | 1.0.0 | ui, agent, system | read | none | global |
+| `project.coordinator.task.retry` | 1.0.0 | agent, system | external-write | confirmation | global |
+| `project.worker.manual-recovery.fail` | 1.0.0 | agent, system | external-write | confirmation | global |
 | `remote-ssh.bindings.get` | 1.0.0 | ui | read | none | workspace |
 | `remote-ssh.bindings.save` | 1.0.0 | ui | external-write | confirmation | workspace |
 | `remote-ssh.command.cancel` | 1.0.0 | ui, agent | external-write | confirmation | workspace |
@@ -44080,6 +44083,252 @@ Reads the canonical committed Project graph and current update state.
     "status"
   ],
   "title": "View Project DAG"
+}
+```
+
+## `project.coordinator.status.read`
+
+Reads Coordinator and Worker recovery state.
+
+- Version: `1.0.0`
+- Audiences: ui, agent, system
+- Effect: `read`
+- Approval: none
+- Scope: global
+
+### Contract
+
+```json
+{
+  "concurrency": {
+    "idempotency": "none",
+    "revision": "none"
+  },
+  "contractVersion": 1,
+  "inputSchema": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "additionalProperties": false,
+    "properties": {},
+    "type": "object"
+  },
+  "outputSchema": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "additionalProperties": false,
+    "properties": {
+      "active": {
+        "type": "boolean"
+      },
+      "agentId": {
+        "pattern": "^agt_[A-Za-z0-9](?:[A-Za-z0-9_]{10,62}[A-Za-z0-9])$",
+        "type": "string"
+      },
+      "connected": {
+        "type": "boolean"
+      },
+      "pendingCoordinatorPlans": {
+        "maximum": 9007199254740991,
+        "minimum": 0,
+        "type": "integer"
+      },
+      "pendingWorkerExecutions": {
+        "maximum": 9007199254740991,
+        "minimum": 0,
+        "type": "integer"
+      },
+      "runningWorkerExecutions": {
+        "maximum": 9007199254740991,
+        "minimum": 0,
+        "type": "integer"
+      }
+    },
+    "required": [
+      "active",
+      "connected",
+      "runningWorkerExecutions",
+      "pendingWorkerExecutions",
+      "pendingCoordinatorPlans"
+    ],
+    "type": "object"
+  },
+  "resourceKinds": [],
+  "tags": [
+    "project",
+    "coordinator",
+    "worker"
+  ],
+  "title": "Inspect B Runtime"
+}
+```
+
+## `project.coordinator.task.retry`
+
+After explicit confirmation, retries one failed Task on its current assignee with a new A execution fence.
+
+- Version: `1.0.0`
+- Audiences: agent, system
+- Effect: `external-write`
+- Approval: confirmation
+- Scope: global
+
+### Contract
+
+```json
+{
+  "concurrency": {
+    "idempotency": "required",
+    "revision": "none"
+  },
+  "contractVersion": 1,
+  "inputSchema": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "additionalProperties": false,
+    "properties": {
+      "executionId": {
+        "pattern": "^exe_[A-Za-z0-9](?:[A-Za-z0-9_]{10,62}[A-Za-z0-9])$",
+        "type": "string"
+      },
+      "taskId": {
+        "pattern": "^tsk_[A-Za-z0-9](?:[A-Za-z0-9_]{10,62}[A-Za-z0-9])$",
+        "type": "string"
+      }
+    },
+    "required": [
+      "taskId",
+      "executionId"
+    ],
+    "type": "object"
+  },
+  "outputSchema": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "additionalProperties": false,
+    "properties": {
+      "assigneeAgentId": {
+        "pattern": "^agt_[A-Za-z0-9](?:[A-Za-z0-9_]{10,62}[A-Za-z0-9])$",
+        "type": "string"
+      },
+      "executionId": {
+        "pattern": "^exe_[A-Za-z0-9](?:[A-Za-z0-9_]{10,62}[A-Za-z0-9])$",
+        "type": "string"
+      },
+      "previousExecutionId": {
+        "pattern": "^exe_[A-Za-z0-9](?:[A-Za-z0-9_]{10,62}[A-Za-z0-9])$",
+        "type": "string"
+      },
+      "revision": {
+        "maximum": 9007199254740991,
+        "minimum": 1,
+        "type": "integer"
+      },
+      "status": {
+        "const": "offered",
+        "type": "string"
+      },
+      "taskId": {
+        "pattern": "^tsk_[A-Za-z0-9](?:[A-Za-z0-9_]{10,62}[A-Za-z0-9])$",
+        "type": "string"
+      }
+    },
+    "required": [
+      "taskId",
+      "previousExecutionId",
+      "executionId",
+      "assigneeAgentId",
+      "status",
+      "revision"
+    ],
+    "type": "object"
+  },
+  "resourceKinds": [],
+  "tags": [
+    "project",
+    "coordinator",
+    "retry"
+  ],
+  "title": "Retry Failed Task on Current Worker"
+}
+```
+
+## `project.worker.manual-recovery.fail`
+
+After explicit confirmation, fences and fails one manual-recovery Worker execution without rerunning it.
+
+- Version: `1.0.0`
+- Audiences: agent, system
+- Effect: `external-write`
+- Approval: confirmation
+- Scope: global
+
+### Contract
+
+```json
+{
+  "concurrency": {
+    "idempotency": "required",
+    "revision": "none"
+  },
+  "contractVersion": 1,
+  "inputSchema": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "additionalProperties": false,
+    "properties": {
+      "executionId": {
+        "pattern": "^exe_[A-Za-z0-9](?:[A-Za-z0-9_]{10,62}[A-Za-z0-9])$",
+        "type": "string"
+      },
+      "journalUpdatedAt": {
+        "format": "date-time",
+        "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d(?::[0-5]\\d(?:\\.\\d+)?)?(?:Z|([+-](?:[01]\\d|2[0-3]):[0-5]\\d)))$",
+        "type": "string"
+      },
+      "taskId": {
+        "pattern": "^tsk_[A-Za-z0-9](?:[A-Za-z0-9_]{10,62}[A-Za-z0-9])$",
+        "type": "string"
+      }
+    },
+    "required": [
+      "taskId",
+      "executionId",
+      "journalUpdatedAt"
+    ],
+    "type": "object"
+  },
+  "outputSchema": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "additionalProperties": false,
+    "properties": {
+      "executionId": {
+        "pattern": "^exe_[A-Za-z0-9](?:[A-Za-z0-9_]{10,62}[A-Za-z0-9])$",
+        "type": "string"
+      },
+      "revision": {
+        "maximum": 9007199254740991,
+        "minimum": 1,
+        "type": "integer"
+      },
+      "status": {
+        "const": "failed",
+        "type": "string"
+      },
+      "taskId": {
+        "pattern": "^tsk_[A-Za-z0-9](?:[A-Za-z0-9_]{10,62}[A-Za-z0-9])$",
+        "type": "string"
+      }
+    },
+    "required": [
+      "taskId",
+      "executionId",
+      "status",
+      "revision"
+    ],
+    "type": "object"
+  },
+  "resourceKinds": [],
+  "tags": [
+    "project",
+    "worker",
+    "recovery"
+  ],
+  "title": "Resolve Unknown Worker Execution as Failed"
 }
 ```
 
@@ -91562,6 +91811,7 @@ Releases an open Workspace Preview session.
 | Identity and Access |  |  |
 | OpenContent Connection |  |  |
 | Paper Radar | paperRadar: |  |
+| Project Coordinator |  |  |
 | Project DAG | projectDag: |  |
 | Remote SSH |  |  |
 | Research Checkpoints |  |  |

@@ -164,6 +164,61 @@ test('Coordinator requests immutable Task confirmation with A public proposal di
   assert.equal(await journal.pendingCount(), 0)
 })
 
+test('Coordinator retries only the fenced failed execution on its current assignee', async () => {
+  const calls: BCloudRequest[] = []
+  const failed = taskFixture({ status: 'failed', revision: 5 })
+  const retried = taskFixture({
+    status: 'offered',
+    revision: 6,
+    executionId: 'exe_Retried000001'
+  })
+  let current = failed
+  const journal = new FileWorkerJournal(join(await mkdtemp(join(tmpdir(), 'b-coordinator-')), 'state.json'))
+  const coordinator = new Coordinator({
+    execute: async (request) => {
+      calls.push(structuredClone(request))
+      if (request.type === 'task.get') return entity(request.requestId, current)
+      if (request.type === 'task.retry') {
+        current = retried
+        return entity(request.requestId, retried)
+      }
+      throw new Error(`Unexpected ${request.type}`)
+    }
+  }, {
+    current: async () => ({ userId: failed.assigneeUserId, agentId: failed.createdByCoordinatorAgentId })
+  }, journal)
+
+  const result = await coordinator.retryFailedTask(failed.taskId, failed.executionId)
+
+  assert.equal(result.executionId, retried.executionId)
+  const retry = calls.find((request) => request.type === 'task.retry')
+  assert.equal(retry?.type, 'task.retry')
+  if (retry?.type !== 'task.retry') throw new Error('Missing task.retry.')
+  assert.equal(retry.executionId, failed.executionId)
+  assert.equal(retry.expectedRevision, failed.revision)
+  assert.equal(retry.assigneeAgentId, failed.assigneeAgentId)
+  assert.equal(retry.confirmationId, undefined)
+  assert.equal(await journal.pendingCount(), 0)
+})
+
+test('Coordinator refuses manual-recovery retry before A marks the old execution failed', async () => {
+  const task = taskFixture({ status: 'running', revision: 4 })
+  const calls: BCloudRequest[] = []
+  const journal = new FileWorkerJournal(join(await mkdtemp(join(tmpdir(), 'b-coordinator-')), 'state.json'))
+  const coordinator = new Coordinator({ execute: async (request) => {
+    calls.push(structuredClone(request))
+    return entity(request.requestId, task)
+  } }, {
+    current: async () => ({ userId: task.assigneeUserId, agentId: task.createdByCoordinatorAgentId })
+  }, journal)
+
+  await assert.rejects(
+    coordinator.retryFailedTask(task.taskId, task.executionId),
+    /Only a failed Task/u
+  )
+  assert.equal(calls.some((request) => request.type === 'task.retry'), false)
+})
+
 test('Coordinator rejects credential or local-path leakage before task.create', async () => {
   let cloudCalls = 0
   const journal = new FileWorkerJournal(join(await mkdtemp(join(tmpdir(), 'b-coordinator-')), 'state.json'))
