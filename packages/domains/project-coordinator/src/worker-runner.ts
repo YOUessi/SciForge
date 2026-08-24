@@ -61,11 +61,35 @@ export class WorkerRunner {
     await this.options.journal.queue(taskId, executionId, this.timestamp())
   }
 
+  async offer(projectId: string, taskId: string, executionId: string): Promise<WorkerJournalEntry> {
+    return this.options.journal.offer(projectId, taskId, executionId, this.timestamp())
+  }
+
+  async acceptOffer(taskId: string, executionId: string): Promise<Task> {
+    return this.decideOffer(taskId, executionId, 'accepted')
+  }
+
+  async rejectOffer(taskId: string, executionId: string): Promise<Task> {
+    return this.decideOffer(taskId, executionId, 'rejected')
+  }
+
+  async inspectTask(taskId: string): Promise<Task> {
+    return this.loadTask(taskId)
+  }
+
   async recoverPendingWrites(): Promise<number> {
     const principal = await this.options.principal.current()
-    const entries = await this.options.journal.pendingEntries()
+    const recoveredAdmissionKeys = new Set<string>()
     let recovered = 0
+    for (const entry of await this.options.journal.entries()) {
+      if (entry.phase !== 'offered' || !entry.pendingCloudKey) continue
+      await this.recoverOfferDecision(entry, principal.agentId)
+      recoveredAdmissionKeys.add(entry.pendingCloudKey)
+      recovered += 1
+    }
+    const entries = await this.options.journal.pendingEntries()
     for (const entry of entries) {
+      if (recoveredAdmissionKeys.has(entry.idempotencyKey)) continue
       const request = entry.request
       if (
         !('type' in request) ||
@@ -177,6 +201,10 @@ export class WorkerRunner {
     throwIfAborted(signal)
     const principal = await this.options.principal.current()
     let entry = await this.options.journal.get(taskId, executionId)
+    if (entry?.phase === 'offered') {
+      throw new Error('Worker Task offer requires an explicit accept or reject decision.')
+    }
+    if (entry?.phase === 'rejected') return
     if (entry?.phase === 'agent_started') {
       throw await this.manual(entry, 'Agent start was persisted but completion is unknown; automatic rerun is forbidden.')
     }
@@ -446,6 +474,120 @@ export class WorkerRunner {
     }
     if (current.status !== 'running') throw new Error(`Worker cannot run Task in ${current.status} state.`)
     return current
+  }
+
+  private async decideOffer(
+    taskId: string,
+    executionId: string,
+    decision: 'accepted' | 'rejected'
+  ): Promise<Task> {
+    return this.locks.run(taskId, executionId, async () => {
+      const principal = await this.options.principal.current()
+      let entry = await this.options.journal.get(taskId, executionId)
+      if (!entry) throw new Error('Worker Task offer was not durably recorded.')
+
+      if (
+        (decision === 'accepted' && entry.phase !== 'offered' && entry.phase !== 'rejected') ||
+        (decision === 'rejected' && entry.phase === 'rejected')
+      ) {
+        const current = await this.loadTask(taskId)
+        assertExecutionIdentity(current, { taskId, executionId, agentId: principal.agentId })
+        this.assertOfferProject(entry, current)
+        const decisionMatches = decision === 'accepted'
+          ? ['accepted', 'running', 'needs_human', 'succeeded', 'failed', 'cancelled'].includes(current.status)
+          : current.status === 'rejected'
+        if (!decisionMatches) {
+          throw new Error('Worker admission journal and A Task state disagree.')
+        }
+        return current
+      }
+      if (entry.phase !== 'offered') {
+        throw new Error(`Worker cannot ${decision === 'accepted' ? 'accept' : 'reject'} Task offer in ${entry.phase} phase.`)
+      }
+
+      const cloudKey = operationKey(`a-worker-offer:${taskId}:${executionId}:${decision}`)
+      if (entry.pendingCloudKey) {
+        if (entry.pendingCloudKey !== cloudKey) {
+          throw new Error('Worker Task offer already has a different durable decision.')
+        }
+      } else {
+        const task = await this.fencedOfferedTask(entry, principal.agentId)
+        const command = {
+          protocolVersion: '1.0' as const,
+          requestId: operationRequestId(cloudKey),
+          idempotencyKey: cloudKey,
+          type: 'task.transition' as const,
+          taskId,
+          executionId,
+          expectedRevision: task.revision,
+          status: decision
+        }
+        entry = { ...entry, pendingCloudKey: cloudKey, updatedAt: this.timestamp() }
+        await this.options.journal.saveAndEnqueue(entry, {
+          idempotencyKey: cloudKey,
+          request: command
+        })
+      }
+
+      await this.outbox.replay(cloudKey, assigneeFence(principal.agentId))
+      const decided = await this.loadTask(taskId)
+      assertExecutionIdentity(decided, { taskId, executionId, agentId: principal.agentId })
+      this.assertOfferProject(entry, decided)
+      if (decided.status !== decision) {
+        throw new Error(`A did not move the Task offer to ${decision}.`)
+      }
+      await this.options.journal.save({
+        ...entry,
+        phase: decision === 'accepted' ? 'queued' : 'rejected',
+        pendingCloudKey: undefined,
+        updatedAt: this.timestamp()
+      })
+      return decided
+    })
+  }
+
+  private async recoverOfferDecision(entry: WorkerJournalEntry, agentId: string): Promise<void> {
+    if (!entry.pendingCloudKey) throw new Error('Worker Task offer decision has no durable operation key.')
+    const outboxEntry = await this.options.journal.outboxEntry(entry.pendingCloudKey)
+    const request = outboxEntry?.request
+    if (
+      !request || !('type' in request) || request.type !== 'task.transition' ||
+      !('taskId' in request) || request.taskId !== entry.taskId ||
+      !('executionId' in request) || request.executionId !== entry.executionId ||
+      !('status' in request) || (request.status !== 'accepted' && request.status !== 'rejected')
+    ) {
+      throw new Error('Worker Task offer decision does not match its durable transition.')
+    }
+    await this.outbox.replay(entry.pendingCloudKey, assigneeFence(agentId))
+    const decided = await this.loadTask(entry.taskId)
+    assertExecutionIdentity(decided, {
+      taskId: entry.taskId,
+      executionId: entry.executionId,
+      agentId
+    })
+    this.assertOfferProject(entry, decided)
+    if (decided.status !== request.status) {
+      throw new Error(`A did not move the Task offer to ${request.status}.`)
+    }
+    await this.options.journal.save({
+      ...entry,
+      phase: request.status === 'accepted' ? 'queued' : 'rejected',
+      pendingCloudKey: undefined,
+      updatedAt: this.timestamp()
+    })
+  }
+
+  private async fencedOfferedTask(entry: WorkerJournalEntry, agentId: string): Promise<Task> {
+    const task = await this.fencedTask(entry.taskId, entry.executionId, agentId)
+    this.assertOfferProject(entry, task)
+    if (task.status !== 'offered') throw new Error(`Worker cannot decide Task in ${task.status} state.`)
+    return task
+  }
+
+  private assertOfferProject(entry: WorkerJournalEntry, task: Task): void {
+    if (!entry.projectId || task.projectId !== entry.projectId) {
+      throw new Error('Worker Task offer targets a different Project.')
+    }
   }
 
   private async transition(

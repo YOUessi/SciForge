@@ -10,6 +10,7 @@ import type {
   ProjectCoordinatorRecordReviewInput,
   ProjectCoordinatorWorkspace
 } from '../contract.js'
+import { taskFixture } from '../test-fixtures.js'
 import { ProjectCoordinatorPanel } from './ProjectCoordinatorPanel.js'
 import { projectCoordinatorI18nResourceContribution } from './messages.js'
 import type { ProjectCoordinatorRendererClient } from './project-coordinator-capability-client.js'
@@ -20,6 +21,8 @@ test('panel exposes the complete human-facing B workflow without transport inter
   const answers: unknown[] = []
   const reviews: unknown[] = []
   const interventions: unknown[] = []
+  const workerDecisions: unknown[] = []
+  const admissionModes: unknown[] = []
   const workspace = workspaceFixture()
   const client = {
     readWorkspace: async () => workspace,
@@ -34,6 +37,14 @@ test('panel exposes the complete human-facing B workflow without transport inter
     resumeProject: async () => { throw new Error('not used') },
     requestTaskIntervention: async (input: unknown) => {
       interventions.push(input)
+      return {} as never
+    },
+    decideWorkerTask: async (input: unknown) => {
+      workerDecisions.push(input)
+      return {} as never
+    },
+    updateWorkerAdmissionMode: async (input: unknown) => {
+      admissionModes.push(input)
       return {} as never
     }
   } as unknown as ProjectCoordinatorRendererClient
@@ -55,9 +66,9 @@ test('panel exposes the complete human-facing B workflow without transport inter
     assert.match(text, /Coordinator Agent agt_coord/u)
     assert.match(text, /项目负责人/u)
     assert.match(text, /Linux GPU Worker/u)
-    assert.match(text, /server · linux\/x64 · project\.worker\.v1, gpu\.cuda/u)
+    assert.match(text, /server · linux\/x64 · runtime\.file\.change, gpu\.cuda/u)
     assert.match(text, /推荐 agt_worker/u)
-    assert.match(text, /理由：该 Worker 在线，具备 project\.worker\.v1 与 GPU 能力/u)
+    assert.match(text, /理由：该 Agent 在线，Runtime 检测到文件修改与 GPU 能力/u)
     assert.match(text, /待负责人确认/u)
     assert.match(text, /批准/u)
     assert.match(text, /拒绝/u)
@@ -65,8 +76,42 @@ test('panel exposes the complete human-facing B workflow without transport inter
     assert.match(text, /拒绝并重做/u)
     assert.match(text, /请求原 Worker 重试/u)
     assert.match(text, /重新分派/u)
+    assert.match(text, /Task 接收方式/u)
+    assert.match(text, /手动接收/u)
+    assert.match(text, /自动接收/u)
+    assert.match(text, /接受 Task/u)
+    assert.match(text, /拒绝 Task/u)
+    assert.match(text, /需要人工恢复：Agent 已启动，但完成状态未知；禁止自动重跑。/u)
+    assert.match(text, /旧 execution/u)
     assert.doesNotMatch(text, /发起项目|创建并开始协调|项目名称/u)
     assert.doesNotMatch(text, /Inbox ACK|execution fence|durable journal/u)
+
+    const manualMode = buttonNamed(container, '手动接收')
+    const automaticMode = buttonNamed(container, '自动接收')
+    assert.equal(manualMode.getAttribute('aria-pressed'), 'true')
+    assert.equal((manualMode as HTMLButtonElement).disabled, true)
+    assert.equal(automaticMode.getAttribute('aria-pressed'), 'false')
+    assert.equal((automaticMode as HTMLButtonElement).disabled, false)
+    await click(automaticMode, browser)
+    assert.deepEqual(admissionModes, [{ mode: 'automatic' }])
+
+    const currentOffer = workerTaskCard(container, 'exe_offer_current1234567890')
+    const staleOffer = workerTaskCard(container, 'exe_offer_stale1234567890')
+    const manualRecovery = workerTaskCard(container, 'exe_manual_recovery1234567890')
+    assert.deepEqual(buttonNames(currentOffer), ['接受 Task', '拒绝 Task'])
+    assert.deepEqual(buttonNames(staleOffer), [])
+    assert.deepEqual(buttonNames(manualRecovery), [])
+    await click(buttonNamed(currentOffer, '接受 Task'), browser)
+    await click(buttonNamed(currentOffer, '拒绝 Task'), browser)
+    assert.deepEqual(workerDecisions, [{
+      taskId: 'tsk_offer_current1234567890',
+      executionId: 'exe_offer_current1234567890',
+      decision: 'accepted'
+    }, {
+      taskId: 'tsk_offer_current1234567890',
+      executionId: 'exe_offer_current1234567890',
+      decision: 'rejected'
+    }])
 
     await click(buttonNamed(container, '批准'), browser)
     assert.equal(answers.length, 1)
@@ -135,7 +180,7 @@ function installTestI18n(locale: 'en' | 'zh'): void {
 }
 
 function workspaceFixture(): ProjectCoordinatorWorkspace {
-  return {
+  const workspace = {
     runtime: {
       active: true,
       connected: true,
@@ -143,8 +188,41 @@ function workspaceFixture(): ProjectCoordinatorWorkspace {
       agentId: 'agt_coordinator1234567890',
       runningWorkerExecutions: 0,
       pendingWorkerExecutions: 0,
+      offeredWorkerExecutions: 2,
+      workerAdmissionMode: 'manual',
       pendingCoordinatorPlans: 1
     },
+    workerTasks: [{
+      projectId: 'prj_fixture1234567890',
+      taskId: 'tsk_offer_current1234567890',
+      executionId: 'exe_offer_current1234567890',
+      phase: 'offered',
+      updatedAt: '2026-08-24T00:04:00.000Z',
+      task: taskFixture({
+        taskId: 'tsk_offer_current1234567890',
+        projectId: 'prj_fixture1234567890',
+        executionId: 'exe_offer_current1234567890',
+        title: '验证 Worker 接单流程',
+        objective: '确认目标和验收标准后执行任务。',
+        status: 'offered'
+      }),
+      currentExecution: true
+    }, {
+      projectId: 'prj_fixture1234567890',
+      taskId: 'tsk_offer_stale1234567890',
+      executionId: 'exe_offer_stale1234567890',
+      phase: 'offered',
+      updatedAt: '2026-08-24T00:03:00.000Z',
+      currentExecution: false
+    }, {
+      projectId: 'prj_fixture1234567890',
+      taskId: 'tsk_manual_recovery1234567890',
+      executionId: 'exe_manual_recovery1234567890',
+      phase: 'manual_recovery',
+      updatedAt: '2026-08-24T00:02:00.000Z',
+      currentExecution: true,
+      recoveryReason: 'Agent 已启动，但完成状态未知；禁止自动重跑。'
+    }],
     projects: [{
       view: {
         schemaVersion: 1,
@@ -189,7 +267,7 @@ function workspaceFixture(): ProjectCoordinatorWorkspace {
           completionCriteria: [{ criterionId: 'crt_fixture1234567890', text: '结论附带证据' }],
           dependencyTaskIds: [],
           requiredCapabilities: {
-            capabilityIds: ['project.worker.v1'],
+            capabilityIds: ['runtime.file.change'],
             osFamilies: ['linux'],
             architectures: ['x64'],
             minCpuCores: 4,
@@ -222,7 +300,7 @@ function workspaceFixture(): ProjectCoordinatorWorkspace {
           completionCriteria: [{ criterionId: 'crt_failed1234567890', text: '失败后进入人工干预' }],
           dependencyTaskIds: [],
           requiredCapabilities: {
-            capabilityIds: ['project.worker.v1'],
+            capabilityIds: ['runtime.file.change'],
             osFamilies: ['linux'],
             architectures: ['x64'],
             minCpuCores: 4,
@@ -305,7 +383,7 @@ function workspaceFixture(): ProjectCoordinatorWorkspace {
           ownerUserId: 'usr_worker1234567890',
           displayName: 'Linux GPU Worker',
           nodeType: 'server',
-          capabilities: ['project.worker.v1', 'gpu.cuda'],
+          capabilities: ['runtime.file.change', 'gpu.cuda'],
           status: 'online',
           lastSeenAt: '2026-08-24T00:03:59.000Z',
           revision: 4,
@@ -322,7 +400,7 @@ function workspaceFixture(): ProjectCoordinatorWorkspace {
             os: { family: 'linux', architecture: 'x64' },
             cpu: { logicalCores: 16 },
             memory: { totalGB: 64 },
-            capabilities: [{ capabilityId: 'project.worker.v1', evidence: { kind: 'self_reported' } }],
+            capabilities: [{ capabilityId: 'runtime.file.change', evidence: { kind: 'detected' } }],
             gpu: [{ vendor: 'NVIDIA', model: 'A100', memoryGB: 40, evidence: { kind: 'self_reported' } }],
             vpnAccessIds: [],
             slurmClusterIds: [],
@@ -352,7 +430,7 @@ function workspaceFixture(): ProjectCoordinatorWorkspace {
           completionCriteria: [{ criterionId: 'crt_fixture1234567890', text: '结论附带证据' }],
           dependencyTaskIds: [],
           requiredCapabilities: {
-            capabilityIds: ['project.worker.v1'],
+            capabilityIds: ['runtime.file.change'],
             osFamilies: ['linux'],
             architectures: ['x64'],
             minCpuCores: 4,
@@ -364,7 +442,7 @@ function workspaceFixture(): ProjectCoordinatorWorkspace {
           },
           resourceRefIds: [],
           assigneeAgentId: 'agt_worker1234567890',
-          recommendationReason: '该 Worker 在线，具备 project.worker.v1 与 GPU 能力'
+          recommendationReason: '该 Agent 在线，Runtime 检测到文件修改与 GPU 能力'
         }],
         actions: [{
           taskIndex: 0,
@@ -384,12 +462,56 @@ function workspaceFixture(): ProjectCoordinatorWorkspace {
     }],
     unavailableProjects: []
   } as unknown as ProjectCoordinatorWorkspace
+  const template = workspace.projects[0]!.view.tasks[0]!
+  workspace.workerTasks[0]!.task = {
+    ...structuredClone(template),
+    taskId: 'tsk_offer_current1234567890',
+    executionId: 'exe_offer_current1234567890',
+    title: '等待接收的当前 Task',
+    status: 'offered',
+    progress: undefined,
+    resultSummary: undefined,
+    resultProjectRecordId: undefined
+  }
+  workspace.workerTasks[1]!.task = {
+    ...structuredClone(template),
+    taskId: 'tsk_offer_stale1234567890',
+    executionId: 'exe_replacement_current1234567890',
+    title: '已被重新分派的旧 Task',
+    status: 'offered',
+    progress: undefined,
+    resultSummary: undefined,
+    resultProjectRecordId: undefined
+  }
+  return workspace
 }
 
-function buttonNamed(container: { querySelectorAll(selector: string): NodeListOf<Element> }, name: string): Element {
+type QueryRoot = {
+  querySelector(selector: string): Element | null
+  querySelectorAll(selector: string): NodeListOf<Element>
+}
+
+function buttonNamed(container: Pick<QueryRoot, 'querySelectorAll'>, name: string): Element {
   const button = [...container.querySelectorAll('button')].find((candidate) => candidate.textContent?.trim() === name)
   assert.ok(button, `Expected button named ${name}`)
   return button
+}
+
+function buttonNames(container: Pick<QueryRoot, 'querySelectorAll'>): string[] {
+  return [...container.querySelectorAll('button')].map((button) => button.textContent?.trim() ?? '')
+}
+
+function workerTaskCard(
+  container: QueryRoot,
+  executionId: string
+): Element {
+  const section = container.querySelector('[data-coordinator-section="worker-tasks"]')
+  assert.ok(section)
+  const card = [...section.querySelectorAll(':scope > div > div')].find((candidate) => (
+    candidate.textContent?.includes(executionId)
+  ))
+  assert.ok(card, `Expected Worker Task card for ${executionId}`)
+  return card
 }
 
 async function click(element: Element, browser: Window): Promise<void> {

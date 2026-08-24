@@ -55,7 +55,7 @@ test('C and B complete a fenced A/E Worker execution through the durable product
     execute: (request) => fakeA.execute(request),
     executeAsOwner: async () => { throw new Error('unused') },
     wake: () => { wakeCount += 1 },
-    registrationChanged: (enabled) => { registered = enabled }
+    projectRuntimeChanged: (available) => { registered = available }
   })
   const mockE = new MockContentSpacePort({
     downloadPathFor: () => 'private/workspace/inputs/data.csv',
@@ -122,6 +122,10 @@ test('C and B complete a fenced A/E Worker execution through the durable product
   const coordinator = new Coordinator(node, node, journal)
   const errors: string[] = []
   const runtime = new BCRuntime({
+    workerAdmissionSettings: {
+      mode: async () => 'automatic',
+      setMode: async (mode) => mode
+    },
     node,
     journal,
     coordinatorPlans: plans,

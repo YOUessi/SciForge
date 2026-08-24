@@ -5,16 +5,20 @@ import {
 import { z } from 'zod'
 import {
   deviceIdSchema,
+  encodePairingBindCode,
   restRequestSchema,
   type AgentInboxMessage,
   type AgentNode,
   type HumanEndpointBinding,
+  type ManagedProviderContainer,
+  type ProviderLocator,
   type ParticipantProfile,
   type RestRequest,
   type RestResponse,
   type UserPrincipal
 } from '@sciforge/collaboration-contracts'
 import type { DomainMainPackageSecretStoreHost } from '@sciforge/domain-sdk/package-storage'
+import type { DomainMainAgentRuntimeCapabilities } from '@sciforge/domain-sdk/agent-execution'
 import type {
   CollaborationAgentRegisterInput,
   CollaborationConnectionConnectInput,
@@ -23,6 +27,7 @@ import type {
   CollaborationProviderOption
 } from '../contract.js'
 import { CloudProtocolError, collaborationRequestId, type CollaborationCloudClient } from './cloud-client.js'
+import { SCIFORGE_PROJECT_RUNTIME_CAPABILITY_ID } from './bc-node-port.js'
 import { DurableCloudOutbox } from './outbox.js'
 import { CollaborationSettingsService } from './settings.js'
 import { CollaborationLocalStore, EMPTY_COLLABORATION_LOCAL_STATE } from './store.js'
@@ -30,8 +35,6 @@ import { CollaborationLocalStore, EMPTY_COLLABORATION_LOCAL_STATE } from './stor
 export const COLLABORATION_OIDC_ACCESS_TOKEN_KEY = 'oidc-access-token' as const
 export const COLLABORATION_DEVICE_CREDENTIAL_KEY = 'device-credential' as const
 const PAIRING_POLL_KEY = 'pairing-poll' as const
-const WORKER_CAPABILITY = 'project.worker.v1' as const
-const COORDINATOR_CAPABILITY = 'project.coordinator.v1' as const
 
 class CapabilityProfileRevisionConflictError extends Error {
   constructor(readonly currentRevision: number) {
@@ -45,7 +48,8 @@ function capabilityProfileIdempotencyKey(profile: unknown, expectedRevision: num
 }
 
 const pairingPollStateSchema = z.object({
-  bindingRequestId: z.string().regex(/^zbr_[A-Za-z0-9](?:[A-Za-z0-9_]{10,62}[A-Za-z0-9])$/),
+  challengeId: z.string().regex(/^chl_[A-Za-z0-9]{12,64}$/u),
+  pollSecret: z.string().min(32).max(512),
   expiresAt: z.iso.datetime({ offset: true })
 }).strict()
 
@@ -87,7 +91,8 @@ export type CollaborationConnectionOptions = Readonly<{
   inboxHandler: CollaborationInboxHandler
   sanitizeText?: (value: string) => string
   now?: () => Date
-  bcCapabilitiesEnabled?: boolean
+  runtimeCapabilities(): Promise<DomainMainAgentRuntimeCapabilities>
+  projectRuntimeAvailable?: boolean
 }>
 
 export class CollaborationConnection {
@@ -98,13 +103,13 @@ export class CollaborationConnection {
   private abortController: AbortController | null = null
   private pullInFlight: Promise<void> | null = null
   private background: Promise<void>[] = []
-  private bcCapabilitiesEnabled: boolean
+  private projectRuntimeAvailable: boolean
   private capabilityTail: Promise<void> = Promise.resolve()
   private profileTail: Promise<void> = Promise.resolve()
 
   constructor(private readonly options: CollaborationConnectionOptions) {
     this.now = options.now ?? (() => new Date())
-    this.bcCapabilitiesEnabled = options.bcCapabilitiesEnabled ?? false
+    this.projectRuntimeAvailable = options.projectRuntimeAvailable ?? false
   }
 
   state(): CollaborationConnectionState {
@@ -127,8 +132,8 @@ export class CollaborationConnection {
     return this.requireClient().execute(restRequestSchema.parse(request), await this.requireDeviceCredential())
   }
 
-  setBCCapabilities(enabled: boolean): Promise<void> {
-    this.bcCapabilitiesEnabled = enabled
+  setProjectRuntimeAvailable(available: boolean): Promise<void> {
+    this.projectRuntimeAvailable = available
     const advertise = async () => {
       if (!this.client || !await this.options.packageSecrets.has(COLLABORATION_DEVICE_CREDENTIAL_KEY)) return
       const localAgentId = await this.localAgentId()
@@ -141,7 +146,7 @@ export class CollaborationConnection {
         await this.heartbeat(
           credential,
           this.abortController ? 'online' : 'offline',
-          enabled
+          available
         )
         await this.refreshCapabilityProfile(credential, true)
         if (this.abortController) {
@@ -187,7 +192,7 @@ export class CollaborationConnection {
   async acceptAgentRevocation(agentId: string, occurredAt: string): Promise<void> {
     const localAgentId = await this.localAgentId()
     if (!localAgentId || localAgentId !== agentId) {
-      throw new Error('Agent revocation does not target this installation.')
+      throw new Error('Agent revocation does not target this Device.')
     }
     await this.options.packageSecrets.remove(COLLABORATION_DEVICE_CREDENTIAL_KEY)
     await this.options.settings.rememberAgent(undefined)
@@ -227,6 +232,9 @@ export class CollaborationConnection {
           if (endpoint.status === 'active') {
             await this.refreshEndpointLocators(endpoint.humanEndpointId)
           }
+        }
+        if (this.providerOptions.some((provider) => provider.managedContainers)) {
+          await this.refreshManagedContainers()
         }
       } catch (error) {
         // Cached collaboration state remains usable while offline. A later
@@ -337,39 +345,46 @@ export class CollaborationConnection {
     expiresAt: string
     instruction: string
   }>> {
-    const realmUrl = input.locator.realmUrl?.trim()
-    if (!realmUrl) throw new Error('The selected provider requires a realmUrl locator value.')
+    const realmId = input.locator.realmId?.trim()
+    if (!realmId) throw new Error('The selected provider requires a realmId locator value.')
     const request = restRequestSchema.parse({
       protocolVersion: '1.0',
       requestId: collaborationRequestId(),
       type: 'pairing.begin',
       idempotencyKey: `idem_pairing.begin.${digest([
-        realmUrl,
+        input.providerKey,
+        realmId,
         input.requestedDisplayName
       ].join('\u0000')).slice(0, 48)}`,
-      realmUrl
+      provider: input.providerKey,
+      realmId,
+      requestedDisplayName: input.requestedDisplayName
     })
     const response = await this.requireClient().execute(request, await this.requireUserCredential())
     if (response.type === 'rest.error') throw new Error(response.error.message)
     if (response.type !== 'pairing.begun') {
       throw new Error(`Pairing begin returned unexpected ${response.type}.`)
     }
-    const pairingCommand = `sciforge-pair ${response.bindingCode}`
+    const pairingCommand = `/bind ${encodePairingBindCode({
+      challengeId: response.challengeId,
+      challengeCode: response.challengeCode
+    })}`
     if (pairingCommand.length > 64) {
       throw new Error('Pairing service returned a command that exceeds the supported display length.')
     }
     await this.options.packageSecrets.write(PAIRING_POLL_KEY, JSON.stringify({
-      bindingRequestId: response.bindingRequestId,
+      challengeId: response.challengeId,
+      pollSecret: response.pollSecret,
       expiresAt: response.expiresAt
     }))
     const providerLabel = this.providerOptions.find((provider) => (
       provider.providerKey === input.providerKey
     ))?.label ?? input.providerKey
     return {
-      challengeId: response.bindingRequestId,
+      challengeId: response.challengeId,
       pairingCode: pairingCommand,
       expiresAt: response.expiresAt,
-      instruction: `Send this entire command unchanged in ${providerLabel}, in the designated pairing topic or any topic visible to its SciForge integration.`
+      instruction: `Send this entire command unchanged in a private message to the ${providerLabel} Bot.`
     }
   }
 
@@ -386,7 +401,7 @@ export class CollaborationConnection {
     const rawSecret = await this.options.packageSecrets.read(PAIRING_POLL_KEY)
     if (!rawSecret) return { status: 'expired' }
     const poll = pairingPollStateSchema.parse(JSON.parse(rawSecret) as unknown)
-    if (poll.bindingRequestId !== input.challengeId || Date.parse(poll.expiresAt) <= this.now().getTime()) {
+    if (poll.challengeId !== input.challengeId || Date.parse(poll.expiresAt) <= this.now().getTime()) {
       await this.options.packageSecrets.remove(PAIRING_POLL_KEY)
       return { status: 'expired' }
     }
@@ -394,8 +409,8 @@ export class CollaborationConnection {
       protocolVersion: '1.0',
       requestId: collaborationRequestId(),
       type: 'pairing.redeem',
-      idempotencyKey: `idem_pairing.redeem.${digest(poll.bindingRequestId).slice(0, 48)}`,
-      bindingRequestId: poll.bindingRequestId
+      idempotencyKey: `idem_pairing.redeem.${digest(poll.challengeId).slice(0, 48)}`,
+      pollSecret: poll.pollSecret
     }), await this.requireUserCredential())
     if (response.type === 'pairing.pending') {
       return {
@@ -409,19 +424,23 @@ export class CollaborationConnection {
       return { status: 'expired' }
     }
     if (response.type === 'rest.error') throw new Error(response.error.message)
-    if (response.type !== 'pairing.bound') {
+    if (response.type !== 'pairing.verified') {
       throw new Error(`Pairing redeem returned unexpected ${response.type}.`)
     }
+    const currentUserId = this.options.store.snapshot().user?.userId
+    if (!currentUserId || response.userId !== currentUserId) {
+      throw new Error('The verified endpoint does not belong to the current OIDC Principal.')
+    }
     await this.options.packageSecrets.remove(PAIRING_POLL_KEY)
-    const snapshot = await this.refreshParticipant(response.identity.userId)
-    await this.refreshEndpointLocators(response.identity.humanEndpointId)
+    const snapshot = await this.refreshParticipant(response.userId)
+    await this.refreshEndpointLocators(response.humanEndpointId)
     const endpoint = snapshot.humanEndpoints.find((item) => (
-      item.humanEndpointId === response.identity.humanEndpointId
+      item.humanEndpointId === response.humanEndpointId
     ))
     return {
       status: 'verified',
-      userId: response.identity.userId,
-      humanEndpointId: response.identity.humanEndpointId,
+      userId: response.userId,
+      humanEndpointId: response.humanEndpointId,
       assurance: mapAssurance(endpoint?.assurance ?? 'verified')
     }
   }
@@ -439,7 +458,7 @@ export class CollaborationConnection {
       ownerUserId: state.user.userId,
       displayName: input.displayName.trim(),
       nodeType: input.nodeType,
-      capabilities: this.desiredCapabilities(input.capabilities)
+      capabilities: await this.currentCapabilityIds()
     }
     const existing = state.agents.find((agent) => (
       agent.deviceId === settings.deviceId &&
@@ -634,7 +653,7 @@ export class CollaborationConnection {
     this.abortController = controller
     try {
       await this.heartbeat(credential, 'online')
-      await this.refreshCapabilityProfile(credential)
+      await this.refreshCapabilityProfile(credential, true)
       this.connectionState = {
         state: 'connected',
         lastConnectedAt: this.now().toISOString()
@@ -677,33 +696,66 @@ export class CollaborationConnection {
     this.providerOptions = response.providers.map((provider) => ({
       providerKey: provider.provider,
       label: provider.displayName,
+      realmLabel: provider.onboarding.realmLabel,
+      containerLabel: provider.onboarding.containerLabel,
+      topicLabel: provider.onboarding.topicLabel,
+      managedContainers: provider.capabilities.managedContainers === true,
       locatorFields: [{
-        key: 'realmUrl',
-        label: 'Organization / realm URL',
+        key: 'realmId',
+        label: provider.onboarding.realmLabel,
         required: true,
-        placeholder: 'https://organization.example'
+        placeholder: 'organization-id'
       }]
     }))
   }
 
-  private async refreshEndpointLocators(humanEndpointId: string): Promise<void> {
-    const response = await this.requireClient().execute(restRequestSchema.parse({
-      protocolVersion: '1.0',
-      requestId: collaborationRequestId(),
-      type: 'endpoint.locator.list',
-      humanEndpointId,
-      limit: 100
-    }), await this.requireUserCredential())
-    if (response.type === 'rest.error') throw new Error(response.error.message)
-    if (response.type !== 'endpoint.locator_page') {
-      throw new Error(`Endpoint locator query returned unexpected ${response.type}.`)
-    }
+  async refreshEndpointLocators(humanEndpointId: string): Promise<number> {
+    const credential = await this.requireUserCredential()
+    const locators: Array<{ humanEndpointId: string; locator: ProviderLocator }> = []
+    let cursor: string | undefined
+    let pageCount = 0
+    do {
+      const response = await this.requireClient().execute(restRequestSchema.parse({
+        protocolVersion: '1.0',
+        requestId: collaborationRequestId(),
+        type: 'endpoint.locator.list',
+        humanEndpointId,
+        ...(cursor ? { cursor } : {}),
+        limit: 500
+      }), credential)
+      if (response.type === 'rest.error') throw new Error(response.error.message)
+      if (response.type !== 'endpoint.locator_page') {
+        throw new Error(`Endpoint locator query returned unexpected ${response.type}.`)
+      }
+      locators.push(...response.locators.map((locator) => ({ humanEndpointId, locator })))
+      cursor = response.nextCursor
+      pageCount += 1
+      if (pageCount > 1_000) throw new Error('Endpoint locator pagination exceeded the safe page limit.')
+    } while (cursor)
     await this.options.store.transact((draft) => {
       draft.endpointLocators = [
         ...draft.endpointLocators.filter((item) => item.humanEndpointId !== humanEndpointId),
-        ...response.locators.map((locator) => ({ humanEndpointId, locator }))
+        ...locators
       ]
     })
+    return locators.length
+  }
+
+  async refreshManagedContainers(): Promise<readonly ManagedProviderContainer[]> {
+    const response = await this.executeAsUser(restRequestSchema.parse({
+      protocolVersion: '1.0',
+      requestId: collaborationRequestId(),
+      type: 'managed_container.list'
+    }))
+    if (response.type === 'rest.error') throw new Error(response.error.message)
+    if (response.type !== 'rest.collection' || response.items.some((item) => item.type !== 'managed_provider_container')) {
+      throw new Error(`Managed Channel query returned unexpected ${response.type}.`)
+    }
+    const managedContainers = response.items.filter((item): item is ManagedProviderContainer => (
+      item.type === 'managed_provider_container'
+    ))
+    await this.options.store.transact((draft) => { draft.managedContainers = managedContainers })
+    return managedContainers
   }
 
   private async pollLoop(credential: Readonly<{ value: string }>, signal: AbortSignal): Promise<void> {
@@ -728,16 +780,16 @@ export class CollaborationConnection {
   private async heartbeat(
     credential: Readonly<{ value: string }>,
     connectionStatus: 'online' | 'offline',
-    bcEnabled = this.bcCapabilitiesEnabled
+    projectRuntimeAvailable = this.projectRuntimeAvailable
   ): Promise<void> {
     const settings = await this.options.settings.require()
     const agent = this.options.store.snapshot().agents.find((candidate) => (
       candidate.agentId === settings.agentId
     ))
     if (!agent || agent.lifecycleStatus !== 'active') {
-      throw new Error('This installation has no active collaboration Agent registration.')
+      throw new Error('This Device has no active collaboration Agent registration.')
     }
-    const capabilities = this.desiredCapabilities(agent.capabilities, bcEnabled)
+    const capabilities = await this.currentCapabilityIds(projectRuntimeAvailable)
     const response = await this.requireClient().execute(restRequestSchema.parse({
       protocolVersion: '1.0',
       requestId: collaborationRequestId(),
@@ -844,17 +896,12 @@ export class CollaborationConnection {
     await this.pullInbox({ value: credential }).catch((error) => this.recordError(error, true))
   }
 
-  private desiredCapabilities(
-    capabilities: readonly string[],
-    bcEnabled = this.bcCapabilitiesEnabled
-  ): string[] {
-    const desired = new Set(capabilities.filter((capability) => (
-      capability !== WORKER_CAPABILITY && capability !== COORDINATOR_CAPABILITY
-    )))
-    if (bcEnabled) {
-      desired.add(WORKER_CAPABILITY)
-      desired.add(COORDINATOR_CAPABILITY)
-    }
+  private async currentCapabilityIds(
+    projectRuntimeAvailable = this.projectRuntimeAvailable
+  ): Promise<string[]> {
+    const snapshot = await this.options.runtimeCapabilities()
+    const desired = new Set(snapshot.capabilities.map(({ capabilityId }) => capabilityId))
+    if (projectRuntimeAvailable) desired.add(SCIFORGE_PROJECT_RUNTIME_CAPABILITY_ID)
     return [...desired].sort()
   }
 
@@ -887,6 +934,7 @@ export class CollaborationConnection {
       candidate.agentId === settings.agentId && candidate.lifecycleStatus === 'active'
     ))
     if (!agent) throw new Error('Capability reporting requires the active local Agent.')
+    const runtime = await this.options.runtimeCapabilities()
     const reportedAt = this.now().toISOString()
     const expiresAt = new Date(this.now().getTime() + 6 * 60 * 60_000).toISOString()
     const profile = {
@@ -896,15 +944,27 @@ export class CollaborationConnection {
         ? 'institution_server' as const
         : 'personal_computer' as const,
       os: localOperatingSystem(),
-      runtimeIds: ['sciforge.desktop'],
-      capabilities: this.desiredCapabilities(agent.capabilities).map((capabilityId) => ({
-        capabilityId,
-        evidence: {
-          level: 'configured' as const,
-          checkedAt: reportedAt,
-          summary: 'Enabled by the local SciForge package composition.'
-        }
-      })),
+      runtimeIds: [runtime.runtimeId],
+      capabilities: [
+        ...runtime.capabilities.map((capability) => ({
+          capabilityId: capability.capabilityId,
+          evidence: {
+            level: capability.evidence,
+            checkedAt: reportedAt,
+            summary: capability.summary
+          }
+        })),
+        ...(this.projectRuntimeAvailable
+          ? [{
+              capabilityId: SCIFORGE_PROJECT_RUNTIME_CAPABILITY_ID,
+              evidence: {
+                level: 'configured' as const,
+                checkedAt: reportedAt,
+                summary: 'The local SciForge Project runtime is active for either Project role.'
+              }
+            }]
+          : [])
+      ].sort((left, right) => left.capabilityId.localeCompare(right.capabilityId)),
       gpu: [],
       vpnAccessIds: [],
       slurmClusterIds: [],

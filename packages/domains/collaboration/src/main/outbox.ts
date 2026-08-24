@@ -140,14 +140,52 @@ export class DurableCloudOutbox implements ProjectionCloudOutbox {
       try {
         const response = await client.execute(request, { value: secret })
         if (response.type === 'rest.error') throw new Error(response.error.message)
-        assertCanonicalWriteResponse(request, response)
+        if (
+          request.type === 'inbox.ack'
+          && response.type === 'inbox.acked'
+          && response.ackedSequence < inboxAckSequence(request)
+        ) {
+          throw new Error('Cloud Inbox ACK did not cover the durable sequence.')
+        }
+        const expectedResponse = request.type === 'inbox.ack'
+          ? response.type === 'inbox.acked'
+          : request.type === 'capability.approval.create'
+          ? response.type === 'capability.approval.created'
+          : request.type === 'capability.approval.result' || request.type === 'capability.approval.withdraw'
+            ? response.type === 'rest.entity' && response.entity.type === 'remote_capability_approval'
+            : response.type === 'rest.receipt'
+        if (!expectedResponse) throw new Error(`Cloud write returned unexpected ${response.type}.`)
         const deliveredAt = this.now().toISOString()
         await this.options.store.transact((draft) => {
           const entry = requireOutbox(draft.outbox, next.outboxId)
           entry.state = 'delivered'
           entry.updatedAt = deliveredAt
           entry.deliveredAt = deliveredAt
-          if (request.type !== 'projection.message.publish' || response.type !== 'rest.receipt') return
+          if (
+            request.type === 'capability.approval.create'
+            && response.type === 'capability.approval.created'
+          ) {
+            const approval = draft.remoteApprovals.find((candidate) => (
+              candidate.desktopApprovalId === request.desktopApprovalId
+            ))
+            if (approval) {
+              approval.remoteApprovalId = response.approval.remoteApprovalId
+              approval.state = 'pending'
+              approval.updatedAt = deliveredAt
+            }
+            return
+          }
+          if (request.type === 'capability.approval.result' || request.type === 'capability.approval.withdraw') {
+            const approval = draft.remoteApprovals.find((candidate) => (
+              candidate.remoteApprovalId === request.remoteApprovalId
+            ))
+            if (approval) {
+              approval.state = 'completed'
+              approval.updatedAt = deliveredAt
+            }
+            return
+          }
+          if (request.type !== 'projection.message.publish') return
           const receipt = draft.receipts.find((candidate) => (
             candidate.localItemId === request.localItemId &&
             candidate.projectionId === request.projectionId
@@ -156,7 +194,8 @@ export class DurableCloudOutbox implements ProjectionCloudOutbox {
           receipt.status = 'delivered'
           receipt.updatedAt = deliveredAt
           if (
-            response.receipt.type === 'projection.message.receipt' &&
+            response.type === 'rest.receipt'
+            && response.receipt.type === 'projection.message.receipt' &&
             response.receipt.providerMessageId
           ) {
             receipt.remoteMessageId = response.receipt.providerMessageId
@@ -182,28 +221,6 @@ export class DurableCloudOutbox implements ProjectionCloudOutbox {
   }
 }
 
-function assertCanonicalWriteResponse(
-  request: RestRequest,
-  response: Awaited<ReturnType<CollaborationCloudClient['execute']>>
-): void {
-  if (response.type === 'rest.error') throw new Error(response.error.message)
-  if (request.type === 'projection.message.publish') {
-    if (
-      response.type === 'rest.receipt' &&
-      response.receipt.type === 'projection.message.receipt'
-    ) return
-  } else if (request.type === 'inbox.ack') {
-    if (response.type === 'inbox.acked') {
-      const requestedSequence = request.throughSequence ?? request.sequence
-      if (requestedSequence !== undefined && response.ackedSequence >= requestedSequence) return
-      throw new Error('Cloud Inbox ACK response did not cover the requested sequence.')
-    }
-  } else if (response.type === 'rest.receipt') {
-    return
-  }
-  throw new Error(`Cloud write returned unexpected ${response.type} for ${request.type}.`)
-}
-
 export function createHttpCloudClient(baseUrl: string): CollaborationCloudClient {
   return new HttpCollaborationCloudClient({ baseUrl })
 }
@@ -215,6 +232,12 @@ function requireOutbox(
   const entry = entries.find((candidate) => candidate.outboxId === outboxId)
   if (!entry) throw new Error('Collaboration outbox entry was not found.')
   return entry
+}
+
+function inboxAckSequence(request: Extract<RestRequest, { type: 'inbox.ack' }>): number {
+  if (request.throughSequence !== undefined) return request.throughSequence
+  if (request.sequence !== undefined) return request.sequence
+  throw new Error('Inbox ACK request does not identify a durable sequence.')
 }
 
 function requestId(): `req_${string}` {

@@ -19,6 +19,10 @@ import {
   collaborationEndpointChallengePollResultSchema,
   collaborationEndpointChallengeStartInputSchema,
   collaborationEndpointChallengeStartResultSchema,
+  collaborationManagedContainerManageResultSchema,
+  collaborationManagedContainerInspectInputSchema,
+  collaborationManagedContainerProvisionInputSchema,
+  collaborationManagedContainerArchiveInputSchema,
   collaborationPrimaryAgentSelectInputSchema,
   collaborationPrimaryAgentSelectResultSchema,
   collaborationProjectionLinkInputSchema,
@@ -38,6 +42,7 @@ import {
   type CollaborationConnectionConnectInput,
   type CollaborationEndpointChallengePollInput,
   type CollaborationEndpointChallengeStartInput,
+  type CollaborationManagedContainerManageInput,
   type CollaborationPrimaryAgentSelectInput,
   type CollaborationProjectionLinkInput,
   type CollaborationProjectionShareInput,
@@ -86,7 +91,7 @@ export type {
   CollaborationCloudIdentitySessionInput
 } from './main/connection.js'
 
-type CapabilityEffect = 'read' | 'external-write'
+type CapabilityEffect = 'read' | 'external-write' | 'destructive'
 
 export type CollaborationCapabilityOptions = Readonly<{
   id: string
@@ -142,7 +147,7 @@ export function createDomainMainEntry<CapabilityDefinition = unknown>(
   let owned: OwnedRuntime | null = null
   let activation: Promise<OwnedRuntime> | null = null
   let activatingRuntime: CollaborationRuntime | null = null
-  let bcEnabled = false
+  let projectRuntimeAvailable = false
   let wakeRequested = false
 
   const requireRuntime = (): CollaborationRuntime => {
@@ -158,10 +163,10 @@ export function createDomainMainEntry<CapabilityDefinition = unknown>(
       if (owned && !owned.disposed) owned.runtime.wakeBC()
       else wakeRequested = true
     },
-    registrationChanged: (enabled) => {
-      bcEnabled = enabled
+    projectRuntimeChanged: (available) => {
+      projectRuntimeAvailable = available
       const current = owned && !owned.disposed ? owned.runtime : activatingRuntime
-      if (current) void current.setBCCapabilities(enabled).catch(() => undefined)
+      if (current) void current.setProjectRuntimeAvailable(available).catch(() => undefined)
     }
   })
   const internalServiceDescriptor = defineDomainMainInternalServiceDescriptor({
@@ -187,13 +192,13 @@ export function createDomainMainEntry<CapabilityDefinition = unknown>(
     activate: async (context) => {
       if (owned || activation) throw new Error('Collaboration runtime lifecycle is already active.')
       const pending = (async (): Promise<OwnedRuntime> => {
-        const initialBCEnabled = bcEnabled
+        const initialProjectRuntimeAvailable = projectRuntimeAvailable
         const runtime = createRuntime({
           statePath: collaborationStatePath(context.userDataDir),
           packageSettings: host.packageSettings!,
           packageSecrets: host.packageSecrets!,
           bcPort,
-          bcCapabilitiesEnabled: initialBCEnabled,
+          projectRuntimeAvailable: initialProjectRuntimeAvailable,
           sanitizeText: host.textSanitizer?.sanitizeText
         })
         activatingRuntime = runtime
@@ -201,7 +206,9 @@ export function createDomainMainEntry<CapabilityDefinition = unknown>(
           const deactivate = await runtime.activate(context)
           const record: OwnedRuntime = { runtime, deactivate, disposed: false }
           owned = record
-          if (bcEnabled !== initialBCEnabled) await runtime.setBCCapabilities(bcEnabled)
+          if (projectRuntimeAvailable !== initialProjectRuntimeAvailable) {
+            await runtime.setProjectRuntimeAvailable(projectRuntimeAvailable)
+          }
           if (wakeRequested) {
             wakeRequested = false
             runtime.wakeBC()
@@ -285,10 +292,10 @@ export function createCollaborationCapabilityFactory<CapabilityDefinition>(
     title,
     description,
     effect,
-    approval: effect === 'external-write' ? 'confirmation' : 'none',
+    approval: effect === 'read' ? 'none' : 'confirmation',
     concurrency: {
       revision: 'none',
-      idempotency: effect === 'external-write' ? 'required' : 'none'
+      idempotency: effect === 'read' ? 'none' : 'required'
     },
     inputSchema,
     outputSchema,
@@ -461,6 +468,45 @@ export function createCollaborationCapabilityFactory<CapabilityDefinition>(
               collaborationTaskListInputSchema.parse(raw) as CollaborationTaskListInput
             )
           }
+        })
+      ),
+      capability(
+        COLLABORATION_CAPABILITY_IDS.managedContainerInspect,
+        'Inspect private collaboration Channel',
+        'Reads or refreshes the authenticated user managed Channel and locator status.',
+        'read',
+        collaborationManagedContainerInspectInputSchema,
+        collaborationManagedContainerManageResultSchema,
+        async (raw) => ({
+          output: await options.getRuntime().manageContainer(
+            collaborationManagedContainerInspectInputSchema.parse(raw) as CollaborationManagedContainerManageInput
+          )
+        })
+      ),
+      capability(
+        COLLABORATION_CAPABILITY_IDS.managedContainerProvision,
+        'Provision private collaboration Channel',
+        'Creates or repairs the authenticated user managed Channel through the durable provisioning path.',
+        'external-write',
+        collaborationManagedContainerProvisionInputSchema,
+        collaborationManagedContainerManageResultSchema,
+        async (raw) => ({
+          output: await options.getRuntime().manageContainer(
+            collaborationManagedContainerProvisionInputSchema.parse(raw) as CollaborationManagedContainerManageInput
+          )
+        })
+      ),
+      capability(
+        COLLABORATION_CAPABILITY_IDS.managedContainerArchive,
+        'Archive private collaboration Channel',
+        'Destructively archives the authenticated user managed Channel and pauses its fixed Sessions.',
+        'destructive',
+        collaborationManagedContainerArchiveInputSchema,
+        collaborationManagedContainerManageResultSchema,
+        async (raw) => ({
+          output: await options.getRuntime().manageContainer(
+            collaborationManagedContainerArchiveInputSchema.parse(raw) as CollaborationManagedContainerManageInput
+          )
         })
       )
     ]

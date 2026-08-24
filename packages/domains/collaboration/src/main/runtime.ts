@@ -4,6 +4,7 @@ import { join } from 'node:path'
 import {
   restRequestSchema,
   type AgentInboxMessage,
+  type ManagedProviderContainer,
   type Project,
   type RemoteSessionProjection,
   type RestRequest,
@@ -19,6 +20,7 @@ import type {
   DomainMainPackageSettingsHost
 } from '@sciforge/domain-sdk/package-storage'
 import type {
+  DomainAgentTranscriptMessageEvent,
   DomainMainRuntimeDisposer,
   DomainMainRuntimeLifecycleContext
 } from '@sciforge/domain-sdk/host'
@@ -27,6 +29,7 @@ import type {
   CollaborationEndpointChallengePollInput,
   CollaborationEndpointChallengeStartInput,
   CollaborationAgentRegisterInput,
+  CollaborationManagedContainerManageInput,
   CollaborationPrimaryAgentSelectInput,
   CollaborationProjectionLinkInput,
   CollaborationProjectionShareInput,
@@ -54,9 +57,11 @@ import {
   localProjectionFromRemote
 } from './projection-coordinator.js'
 import { CollaborationSettingsService } from './settings.js'
+import { RemoteApprovalCoordinator } from './remote-approval-coordinator.js'
 import {
   CollaborationLocalStore,
   FileCollaborationStateBackend,
+  type CollaborationLocalProjection,
   type CollaborationStateBackend
 } from './store.js'
 import type {
@@ -74,7 +79,7 @@ export type CollaborationRuntimeOptions = Readonly<{
   sanitizeText?: (value: string) => string
   now?: () => Date
   bcPort?: Pick<CollaborationBCNodePortImpl, 'current' | 'execute' | 'executeAsOwner' | 'wake' | 'handle'>
-  bcCapabilitiesEnabled?: boolean
+  projectRuntimeAvailable?: boolean
 }>
 
 export class CollaborationRuntime {
@@ -84,6 +89,10 @@ export class CollaborationRuntime {
   private outbox: DurableCloudOutbox | null = null
   private projections: ProjectionCoordinator | null = null
   private context: DomainMainRuntimeLifecycleContext | null = null
+  private readonly transcriptSubscriptions = new Map<string, Readonly<{
+    controller: AbortController
+    task: Promise<void>
+  }>>()
   private active = false
   private localAgentIdentity: string | undefined
   private bcAbortController: AbortController | null = null
@@ -103,8 +112,10 @@ export class CollaborationRuntime {
 
   async activate(context: DomainMainRuntimeLifecycleContext): Promise<DomainMainRuntimeDisposer> {
     if (this.active) throw new Error('Collaboration runtime is already active.')
-    if (!context.agentExecution) {
-      throw new Error('Collaboration requires the canonical Agent execution Host.')
+    const agentExecution = context.agentExecution
+    const readRuntimeCapabilities = agentExecution?.capabilities
+    if (!readRuntimeCapabilities) {
+      throw new Error('Collaboration requires the canonical Agent execution Host with Runtime capabilities.')
     }
     if (!context.turnEvents) {
       throw new Error('Collaboration requires canonical Agent turn lifecycle events.')
@@ -128,15 +139,29 @@ export class CollaborationRuntime {
     })
     const projections = new ProjectionCoordinator({
       store: this.store,
-      agentExecution: context.agentExecution,
+      agentExecution,
       agentThreads: context.agentThreads,
       cloudOutbox: outbox,
       localAgentId: () => this.localAgentIdentity,
       sanitizeText: this.options.sanitizeText,
       now: this.options.now
     })
+    const remoteApprovals = context.remoteCapabilityApprovals
+      ? new RemoteApprovalCoordinator({
+          store: this.store,
+          outbox,
+          host: context.remoteCapabilityApprovals,
+          localAgentId: () => this.localAgentIdentity,
+          now: this.options.now
+        })
+      : null
     const inboxHandler: CollaborationInboxHandler = {
       handle: async (message) => {
+        if (message.payload.type === 'capability.approval.decision') {
+          if (!remoteApprovals) throw new Error('Remote capability approval Host is unavailable.')
+          await remoteApprovals.handleInbox(message)
+          return
+        }
         if (message.payload.type === 'personal.message.received') {
           await projections.acceptPersonalInbox(message)
           return
@@ -171,7 +196,8 @@ export class CollaborationRuntime {
       inboxHandler,
       sanitizeText: this.options.sanitizeText,
       now: this.options.now,
-      bcCapabilitiesEnabled: this.options.bcCapabilitiesEnabled
+      runtimeCapabilities: () => readRuntimeCapabilities(),
+      projectRuntimeAvailable: this.options.projectRuntimeAvailable
     })
     this.connection = connection
     this.outbox = outbox
@@ -179,9 +205,11 @@ export class CollaborationRuntime {
 
     const disposeTurnEvents = context.turnEvents.subscribe(async (event) => {
       if (event.kind !== 'after-turn' || !('turnId' in event) || !event.turnId) return
-      const matching = this.store.snapshot().projections.filter((projection) => (
-        projection.runtimeId === event.runtimeId && projection.threadId === event.threadId
-      ))
+      const matching = activeProjectionBindingsForSession(
+        this.store.snapshot().projections,
+        event.runtimeId,
+        event.threadId
+      )
       if (matching.length !== 1) return
       const thread = await context.agentThreads.read({
         runtimeId: event.runtimeId,
@@ -196,10 +224,13 @@ export class CollaborationRuntime {
         clientDirectiveId: event.clientDirectiveId,
         messages: turn.messages
       })
+      this.syncTranscriptSubscriptions()
     })
+    const disposeRemoteApprovals = remoteApprovals?.subscribe() ?? (() => undefined)
 
     await this.reconcileTranscriptSnapshots()
     await projections.recover()
+    this.syncTranscriptSubscriptions()
     await connection.activate()
     this.disposeCloudIdentitySession = cloudIdentitySessionBroker.subscribe((session) => {
       const apply = () => this.applyCloudIdentitySession(session)
@@ -208,6 +239,7 @@ export class CollaborationRuntime {
 
     return async () => {
       await disposeTurnEvents()
+      disposeRemoteApprovals()
       await this.dispose()
     }
   }
@@ -219,6 +251,13 @@ export class CollaborationRuntime {
     this.disposeCloudIdentitySession = null
     this.bcAbortController?.abort()
     this.bcAbortController = null
+    for (const subscription of this.transcriptSubscriptions.values()) {
+      subscription.controller.abort()
+    }
+    await Promise.allSettled(
+      [...this.transcriptSubscriptions.values()].map((subscription) => subscription.task)
+    )
+    this.transcriptSubscriptions.clear()
     this.projections?.stop()
     await this.connection?.dispose()
     await Promise.allSettled([
@@ -308,6 +347,7 @@ export class CollaborationRuntime {
         ...(connectionState.lastError ? { lastError: connectionState.lastError } : {})
       },
       providerOptions: [...connection.providers()],
+      managedContainers: state.managedContainers,
       ...(participant ? { participant } : {}),
       projections,
       projects: projectViews,
@@ -383,8 +423,7 @@ export class CollaborationRuntime {
       })
       const agent = await connection.registerAgent({
         displayName: `${hostname() || 'SciForge Desktop'} Agent`,
-        nodeType: 'desktop',
-        capabilities: []
+        nodeType: 'desktop'
       })
       this.localAgentIdentity = agent.agentId
     } catch (error) {
@@ -418,8 +457,8 @@ export class CollaborationRuntime {
     return this.requireConnection().executeAsUser(restRequestSchema.parse(request) as RestRequest)
   }
 
-  setBCCapabilities(enabled: boolean): Promise<void> {
-    return this.requireConnection().setBCCapabilities(enabled)
+  setProjectRuntimeAvailable(available: boolean): Promise<void> {
+    return this.requireConnection().setProjectRuntimeAvailable(available)
   }
 
   wakeBC(): void {
@@ -488,7 +527,10 @@ export class CollaborationRuntime {
         bindingMode: input.mode
       }))
     })
-    if (input.mode === 'existing') await this.reconcileProjectionTranscript(projection.projectionId)
+    if (input.mode === 'existing') {
+      await this.reconcileProjectionTranscript(projection.projectionId)
+      this.syncTranscriptSubscriptions()
+    }
     return this.projectionView(projection)
   }
 
@@ -498,7 +540,53 @@ export class CollaborationRuntime {
     ))
     if (!local) throw new Error('Projection was not found.')
     if (local.projection.revision !== input.expectedRevision) throw new Error('Projection revision is stale.')
-    if (input.action === 'relink') {
+    if (input.action === 'relink' || input.action === 'restore') {
+      const occupied = this.store.snapshot().projections.some((candidate) => (
+        candidate.projection.projectionId !== input.projectionId &&
+        candidate.projection.status !== 'closed' &&
+        candidate.runtimeId === input.runtimeId &&
+        candidate.threadId === input.threadId
+      ))
+      if (occupied) throw new Error('This local Session already has an active remote projection.')
+      if (input.action === 'restore') {
+        if (local.projection.status !== 'closed') throw new Error('Only a closed projection can be restored.')
+        const pausedResponse = await this.requireConnection().executeAsUser(restRequestSchema.parse({
+          protocolVersion: '1.0',
+          requestId: collaborationRequestId(),
+          type: 'projection.update',
+          idempotencyKey: `idem_projection.restore.${digest(`${input.projectionId}\u0000${input.expectedRevision}`).slice(0, 48)}`,
+          projectionId: input.projectionId,
+          expectedRevision: input.expectedRevision,
+          status: 'paused'
+        }))
+        const paused = requireProjectionResponse(pausedResponse)
+        await this.replaceProjection(paused)
+        await this.store.transact((draft) => {
+          const target = draft.projections.find((candidate) => (
+            candidate.projection.projectionId === input.projectionId
+          ))!
+          target.runtimeId = input.runtimeId
+          target.threadId = input.threadId
+          target.workspaceRoot = input.workspaceRoot
+          target.bindingMode = 'existing'
+          target.lastError = undefined
+        })
+        const activeResponse = await this.requireConnection().executeAsUser(restRequestSchema.parse({
+          protocolVersion: '1.0',
+          requestId: collaborationRequestId(),
+          type: 'projection.update',
+          idempotencyKey: `idem_projection.restore.activate.${digest(`${input.projectionId}\u0000${paused.revision}`).slice(0, 48)}`,
+          projectionId: input.projectionId,
+          expectedRevision: paused.revision,
+          status: 'active'
+        }))
+        const active = requireProjectionResponse(activeResponse)
+        await this.replaceProjection(active)
+        await this.requireProjections().recover()
+        await this.reconcileProjectionTranscript(input.projectionId)
+        this.syncTranscriptSubscriptions()
+        return this.projectionView(active)
+      }
       if (local.projection.status !== 'paused') throw new Error('Pause a projection before relinking it.')
       await this.store.transact((draft) => {
         const target = draft.projections.find((candidate) => (
@@ -511,6 +599,7 @@ export class CollaborationRuntime {
         target.lastError = undefined
       })
       await this.reconcileProjectionTranscript(input.projectionId)
+      this.syncTranscriptSubscriptions()
       return this.projectionView(local.projection)
     }
     const response = await this.requireConnection().executeAsUser(restRequestSchema.parse({
@@ -528,6 +617,7 @@ export class CollaborationRuntime {
     const projection = requireProjectionResponse(response)
     await this.replaceProjection(projection)
     if (projection.status === 'active') await this.requireProjections().recover()
+    this.syncTranscriptSubscriptions()
     return this.projectionView(projection)
   }
 
@@ -573,7 +663,115 @@ export class CollaborationRuntime {
       await this.requireProjections().retry(input.id!)
       return
     }
-    if (input.scope === 'task') this.requireConnection().wake()
+    if (input.scope === 'task') this.wakeBC()
+  }
+
+  async manageContainer(input: CollaborationManagedContainerManageInput): Promise<Readonly<{
+    managedContainer: ManagedProviderContainer | null
+    locatorCount?: number
+  }>> {
+    const connection = this.requireConnection()
+    if (input.action === 'refresh-locators') {
+      return {
+        managedContainer: null,
+        locatorCount: await connection.refreshEndpointLocators(input.humanEndpointId)
+      }
+    }
+    if (input.action === 'refresh-status') {
+      const containers = await connection.refreshManagedContainers()
+      const pending = new Map<string, number>()
+      for (const container of containers) {
+        if (!container.container || !['active', 'drifted', 'failed'].includes(container.status)) continue
+        pending.set(container.managedContainerId, container.revision)
+        await connection.executeAsUser(restRequestSchema.parse({
+          protocolVersion: '1.0',
+          requestId: collaborationRequestId(),
+          type: 'managed_container.inspect',
+          idempotencyKey: `idem_managed_container.inspect.${digest(`${container.managedContainerId}\u0000${container.revision}`).slice(0, 48)}`,
+          managedContainerId: container.managedContainerId,
+          expectedRevision: container.revision
+        }))
+      }
+      for (let attempt = 0; attempt < 40 && pending.size > 0; attempt += 1) {
+        await delay(250)
+        const refreshed = await connection.refreshManagedContainers()
+        for (const container of refreshed) {
+          const previousRevision = pending.get(container.managedContainerId)
+          if (previousRevision !== undefined && container.revision !== previousRevision) {
+            pending.delete(container.managedContainerId)
+          }
+        }
+      }
+      return { managedContainer: null }
+    }
+    const state = this.store.snapshot()
+    let response: RestResponse
+    if (input.action === 'ensure') {
+      if (!state.user) throw new Error('A verified user is required to create a managed Channel.')
+      const provider = state.endpoints.find((endpoint) => (
+        endpoint.humanEndpointId === input.humanEndpointId
+      ))?.identity.provider
+      if (!provider || !connection.providers().some((option) => (
+        option.providerKey === provider && option.managedContainers
+      ))) {
+        throw new Error('This endpoint Provider does not offer managed Channels.')
+      }
+      const existing = state.managedContainers.find((container) => (
+        container.humanEndpointId === input.humanEndpointId
+      ))
+      const requestId = collaborationRequestId()
+      const retryToken = existing?.status === 'failed' && !existing.container
+        ? `${existing.revision}\u0000${requestId}`
+        : undefined
+      response = await connection.executeAsUser(restRequestSchema.parse({
+        protocolVersion: '1.0',
+        requestId,
+        type: 'managed_container.ensure',
+        idempotencyKey: managedContainerEnsureIdempotencyKey(
+          state.user.userId,
+          input.humanEndpointId,
+          retryToken
+        ),
+        humanEndpointId: input.humanEndpointId,
+        policy: {
+          version: 1,
+          visibility: 'private',
+          history: 'protected',
+          membership: 'owner_and_message_bot',
+          memberManagement: 'provisioning_service_only',
+          channelManagement: 'provisioning_service_only',
+          ownerCanSend: true,
+          ownerCanCreateTopics: true,
+          messageBotCanSend: true,
+          messageBotCreatesProjectTopics: false
+        }
+      }))
+    } else {
+      response = await connection.executeAsUser(restRequestSchema.parse({
+        protocolVersion: '1.0',
+        requestId: collaborationRequestId(),
+        type: input.action === 'reconcile'
+          ? 'managed_container.reconcile'
+          : 'managed_container.archive',
+        idempotencyKey: `idem_managed_container.${input.action}.${digest(`${input.managedContainerId}\u0000${input.expectedRevision}`).slice(0, 48)}`,
+        managedContainerId: input.managedContainerId,
+        expectedRevision: input.expectedRevision
+      }))
+    }
+    if (response.type === 'rest.error') throw new Error(response.error.message)
+    if (response.type !== 'rest.entity' || response.entity.type !== 'managed_provider_container') {
+      throw new Error(`Managed Channel command returned unexpected ${response.type}.`)
+    }
+    const managedContainer = response.entity
+    await this.store.transact((draft) => {
+      draft.managedContainers = [
+        ...draft.managedContainers.filter((item) => (
+          item.managedContainerId !== managedContainer.managedContainerId
+        )),
+        managedContainer
+      ]
+    })
+    return { managedContainer }
   }
 
   listTasks(input: CollaborationTaskListInput): readonly CollaborationTaskView[] {
@@ -593,15 +791,37 @@ export class CollaborationRuntime {
   }
 
   private async reconcileProjectionTranscript(projectionId: string): Promise<void> {
-    const projection = this.store.snapshot().projections.find((candidate) => (
+    const state = this.store.snapshot()
+    const projection = state.projections.find((candidate) => (
       candidate.projection.projectionId === projectionId
     ))
     if (!projection?.threadId || !this.context) return
+    const finalizedTurnIds = new Set(state.queue
+      .filter((item) => (
+        item.projectionId === projectionId &&
+        item.direction === 'outbound' &&
+        item.kind === 'assistant-reply' &&
+        Boolean(item.turnId)
+      ))
+      .map((item) => item.turnId!))
+    const recoverableTurnIds = new Set(state.queue
+      .filter((item) => (
+        item.projectionId === projectionId &&
+        item.direction === 'inbound' &&
+        item.origin === 'human-endpoint' &&
+        item.kind === 'user-message' &&
+        item.state === 'completed' &&
+        Boolean(item.turnId) &&
+        !finalizedTurnIds.has(item.turnId!)
+      ))
+      .map((item) => item.turnId!))
+    if (recoverableTurnIds.size === 0) return
     const thread = await this.context.agentThreads.read({
       runtimeId: projection.runtimeId,
       threadId: projection.threadId
     })
     for (const turn of thread.turns) {
+      if (!recoverableTurnIds.has(turn.id)) continue
       await this.requireProjections().reconcileCanonicalTurn({
         runtimeId: projection.runtimeId,
         threadId: projection.threadId,
@@ -645,6 +865,84 @@ export class CollaborationRuntime {
       projection,
       notifiedRevision
     )
+    this.syncTranscriptSubscriptions()
+  }
+
+  private syncTranscriptSubscriptions(): void {
+    if (!this.active || !this.context || !this.projections) return
+    const desired = new Map<string, Readonly<{ runtimeId: string; threadId: string }>>()
+    for (const projection of this.store.snapshot().projections) {
+      if (projection.projection.status !== 'active' || !projection.threadId) continue
+      const identity = transcriptSubscriptionKey(projection.runtimeId, projection.threadId)
+      desired.set(identity, Object.freeze({
+        runtimeId: projection.runtimeId,
+        threadId: projection.threadId
+      }))
+    }
+    for (const [identity, subscription] of this.transcriptSubscriptions) {
+      if (!desired.has(identity)) {
+        this.transcriptSubscriptions.delete(identity)
+        subscription.controller.abort()
+      }
+    }
+    for (const [identity, target] of desired) {
+      if (this.transcriptSubscriptions.has(identity)) continue
+      const controller = new AbortController()
+      const task = this.consumeTranscriptProgress(target, controller.signal)
+        .catch(() => undefined)
+        .finally(() => {
+          if (this.transcriptSubscriptions.get(identity)?.controller === controller) {
+            this.transcriptSubscriptions.delete(identity)
+          }
+        })
+      this.transcriptSubscriptions.set(identity, Object.freeze({ controller, task }))
+    }
+  }
+
+  private async consumeTranscriptProgress(
+    target: Readonly<{ runtimeId: string; threadId: string }>,
+    signal: AbortSignal
+  ): Promise<void> {
+    let afterSequence: number | undefined
+    while (this.active && !signal.aborted && this.context && this.projections) {
+      try {
+        if (afterSequence === undefined) {
+          const thread = await this.context.agentThreads.read(target)
+          const watermark = Number(thread.watermark)
+          if (Number.isSafeInteger(watermark) && watermark >= 0) afterSequence = watermark
+        }
+        for await (const message of this.context.agentThreads.subscribeMessages({
+          ...target,
+          ...(afterSequence === undefined ? {} : { afterSequence }),
+          signal
+        })) {
+          afterSequence = Math.max(afterSequence ?? 0, message.sequence)
+          await this.mirrorLiveProgress(target, message)
+        }
+      } catch {
+        if (signal.aborted || !this.active) return
+      }
+      await abortableDelay(1_000, signal)
+    }
+  }
+
+  private async mirrorLiveProgress(
+    target: Readonly<{ runtimeId: string; threadId: string }>,
+    message: DomainAgentTranscriptMessageEvent
+  ): Promise<void> {
+    if (message.kind !== 'assistant-progress' || !message.turnId) return
+    const matching = activeProjectionBindingsForSession(
+      this.store.snapshot().projections,
+      target.runtimeId,
+      target.threadId
+    )
+    if (matching.length !== 1) return
+    await this.requireProjections().mirrorCanonicalTurn({
+      runtimeId: target.runtimeId,
+      threadId: target.threadId,
+      turnId: message.turnId,
+      messages: [message]
+    })
   }
 
   private projectionView(projection: RemoteSessionProjection): CollaborationProjectionView {
@@ -669,6 +967,7 @@ export class CollaborationRuntime {
         projection.locator.containerDisplayName,
         projection.locator.topicDisplayName
       ].filter(Boolean).join(' / ') || undefined,
+      remoteLocator: projection.locator,
       status: projection.status,
       allowUserIds: projection.allowedSenderUserIds,
       revision: projection.revision,
@@ -710,6 +1009,18 @@ export class CollaborationRuntime {
 
 export function collaborationStatePath(userDataDir: string): string {
   return join(userDataDir, 'domains', 'collaboration', 'state.json')
+}
+
+export function activeProjectionBindingsForSession(
+  projections: readonly CollaborationLocalProjection[],
+  runtimeId: string,
+  threadId: string
+): CollaborationLocalProjection[] {
+  return projections.filter((projection) => (
+    projection.projection.status === 'active' &&
+    projection.runtimeId === runtimeId &&
+    projection.threadId === threadId
+  ))
 }
 
 function requireProjectionResponse(response: RestResponse): RemoteSessionProjection {
@@ -758,4 +1069,34 @@ function replaceById<Value>(
 
 function digest(value: string): string {
   return createHash('sha256').update(value).digest('hex')
+}
+
+function delay(milliseconds: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, milliseconds))
+}
+
+function transcriptSubscriptionKey(runtimeId: string, threadId: string): string {
+  return JSON.stringify([runtimeId.trim(), threadId.trim()])
+}
+
+function abortableDelay(milliseconds: number, signal: AbortSignal): Promise<void> {
+  if (signal.aborted) return Promise.resolve()
+  return new Promise((resolve) => {
+    const finish = (): void => {
+      clearTimeout(timer)
+      signal.removeEventListener('abort', finish)
+      resolve()
+    }
+    const timer = setTimeout(finish, milliseconds)
+    signal.addEventListener('abort', finish, { once: true })
+  })
+}
+
+export function managedContainerEnsureIdempotencyKey(
+  userId: string,
+  humanEndpointId: string,
+  retryToken?: string
+): string {
+  const attempt = retryToken ? `\u0000retry\u0000${retryToken}` : ''
+  return `idem_managed_container.ensure.${digest(`${userId}\u0000${humanEndpointId}${attempt}`).slice(0, 48)}`
 }

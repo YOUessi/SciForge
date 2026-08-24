@@ -21,6 +21,17 @@ Package 通过标准 manifest 和生成式 composition 被发现。Host 只依�
 
 C 以独立 collaboration-node package 提供 Principal、Cloud 调用和 Inbox 交付。B 通过 C 的 `collaboration.bc-node` 公共服务访问 A，不导入 C 私有实现，也不直接持有 OIDC 或 Device credential。
 
+### 与多用户 SciForge 设计的对应关系
+
+- Coordinator 与 Worker 是同一套 SciForge 在不同 Project/Task 中承担的角色，不是两种安装包。同一 B runtime 同时装配 Coordinator 与 Worker Runner；是否进入某条工作流由 A 投递的 Project/Task 及当前 `agentId` 决定。
+- 没有 Coordinator 账号或 Worker 账号。User 只完成统一 OIDC 身份、Device 和 Agent 注册；不同 Project 可以将同一 Agent 指定为 Coordinator 或 Task assignee。
+- Agent 注册不接受手工 capabilities。C 从 Host 当前 Runtime 读取真实快照，上报 command/file/web/skills 等实际可用能力；B 加载后由系统自动增加 `sciforge.project-runtime.v1`，不使用角色型能力。
+- Project 负责人是 Cloud 中的 Owner User，Coordinator 是该 Project 指定的 Agent，成员是获准参与 Project 的 User，Worker 是被具体 Task 指派的 Agent，节点是承载 Agent 的桌面或服务器。成员、Worker、节点和执行者不是同义词。
+- A 是 Project、Task/execution、ProjectRecord、Inbox 与 HumanNeeded 的事实源；B 只保存可恢复的 Plan、journal 和 outbox，不保存第二份云端业务状态。
+- 设计草案中的 `taskId + revision` 在正式合同中强化为 `(taskId, executionId) + expectedRevision`。改派或 retry 会产生新的 execution fence，旧节点不能继续提交 progress、ResourceRef 或 terminal result。
+- Coordinator 是正式 Project 内容的唯一 Agent 作者；Owner User 仍是人员安排、结果接受和 Project 完成的最终批准者。这不是第二个 Coordinator，而是人类权限边界。
+- A 会为成功 Task 原子生成候选 `task_result` ProjectRecord；B 不手工提交第二份 Task Result。B 只在验收结果后生成正式 `summary`，再由 Owner 接受并批准 Project 收尾。
+
 ## 3. Project 创建与自然语言入口
 
 Project 创建采用一条正式路径：用户通过 SciForge Agent Runtime 用自然语言表达项目目标，Agent 调用受治理的 Project 创建 capability。该 capability 负责生成并校验结构化输入，再写入 A。
@@ -52,8 +63,11 @@ Project Owner 始终是人工决策者。以下动作不能由 Agent 静默替�
 
 ```text
 C 收到 task.offered
-  -> B 先按 (taskId, executionId) durable queue
+  -> B 先按 (taskId, executionId) durable 保存 offered
   -> C 才可 ACK Inbox
+  -> 桌面默认在 Worker Task 面板展示目标、验收标准和 execution
+  -> Worker 明确接受或拒绝；无人值守节点可显式启用本机自动接单
+  -> 接受决定与 task.transition 先进入同一 durable outbox
   -> B 校验 assignee 与 execution fence
   -> A portable ResourceRef
   -> E materialize / agent download
@@ -65,6 +79,8 @@ C 收到 task.offered
 ```
 
 Worker journal、锁和恢复主键统一为 `(taskId, executionId)`。Agent 启动和 E 外部写入前先持久化阶段；崩溃后不能自动重跑结果未知的 Agent，也不能重复上传结果未知的文件。所有 progress、ResourceRef 和 terminal write 都在发送前重新检查 A execution fence。
+
+接单策略只是本机执行策略，不是账号角色或对外能力声明。切换手动/自动接单不会把 User 注册成 Worker，也不会修改 Agent 的能力清单；角色仍只由 Project 的 `coordinatorAgentId` 和 Task 的 `assigneeAgentId` 决定。拒绝 Task 会提交精确 execution 的正式 `rejected` transition，接受后才允许启动唯一 Worker Runner。
 
 成功结果只包含：
 
@@ -80,6 +96,8 @@ Worker journal、锁和恢复主键统一为 `(taskId, executionId)`。Agent 启
 B renderer 与 backend 同包同版本。GUI 只呈现和操作下列 B 协调对象：
 
 - Project 当前状态和目标
+- 当前 Agent 收到的 Worker Task、目标、验收标准、execution 状态与接受/拒绝入口
+- 本机 Worker 手动/自动接单策略
 - 结构化 Plan 与 Task 依赖
 - Project 成员、可用 Worker 和能力状态
 - 推荐执行者与推荐理由
@@ -98,8 +116,8 @@ GUI 不提供第二个手工 Project 创建表单，不保存 A 状态副本，�
 - 真实 Task 为 `tsk_5ba07b6c05394effaca641e8dcbf2307`，execution 为 `exe_58201538f02e46319eb13f1c944d7c95`，由独立 Linux Worker `agt_65d746f7650e47089f87566742df0f2f` 执行；Task Result `rec_0e10834c0b744d808c843c58a24af207` 与最终 Summary `rec_fac072ee6076417bad980317fcde60ca` 均由 Owner 正式接受。
 - 该次连续实测没有使用 Owner-direct Task 绕过 Coordinator，也没有手工调用 Worker Task API；A 保持 Project/Task/execution/HumanNeeded/ProjectRecord 权威，B 通过 C 的正式传输与 Principal 边界运行。
 - Worker durability、同 key/同 payload 重放、旧 execution 拦截、ResourceRef 边界和 terminal fence 有自动化覆盖。
-- B package 测试：53 passed。
-- C package 测试：47 passed。
+- B package 测试：62 passed。
+- C package 测试：82 passed。
 - 生成式 domain composition freshness check：通过。
 - capability governance check：通过。
 

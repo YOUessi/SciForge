@@ -40,27 +40,29 @@ import {
 const BASE_URL = 'https://collaboration.example.test'
 const OIDC_TOKEN = 'o'.repeat(40)
 const DEVICE_CREDENTIAL = 'd'.repeat(40)
-const BINDING_REQUEST_ID = 'zbr_BindingRequest0001'
+const CHALLENGE_ID = `chl_${'c'.repeat(32)}`
+const POLL_SECRET = 'p'.repeat(40)
 
-test('C pairing uses the A binding contract and never persists a poll credential', async () => {
+test('C pairing uses the selected challenge contract with the existing A OIDC credential', async () => {
   const fixture = await connectionFixture({ oidc: true })
   const credentials: Array<string | undefined> = []
   fixture.client.execute = async (request, credential) => {
     credentials.push(credential?.value)
     if (request.type === 'endpoint.catalog.get') return endpointCatalog(request.requestId)
     if (request.type === 'pairing.begin') {
-      assert.equal(request.realmUrl, 'https://research.example')
+      assert.equal(request.realmId, 'research.example')
       return {
         protocolVersion: '1.0', type: 'pairing.begun', requestId: request.requestId,
-        bindingRequestId: BINDING_REQUEST_ID,
-        bindingCode: 'PAIR-2026-TEST',
+        challengeId: CHALLENGE_ID,
+        challengeCode: 'pairing-code',
+        pollSecret: POLL_SECRET,
         expiresAt: '2099-08-15T09:00:00.000Z'
       }
     }
     assert.equal(request.type, 'pairing.redeem')
     return {
       protocolVersion: '1.0', type: 'pairing.pending', requestId: request.requestId,
-      bindingRequestId: BINDING_REQUEST_ID, retryAfterSeconds: 7
+      challengeId: CHALLENGE_ID, retryAfterSeconds: 7
     }
   }
   await fixture.connection.activate()
@@ -68,19 +70,20 @@ test('C pairing uses the A binding contract and never persists a poll credential
   const begun = await fixture.connection.startChallenge({
     providerKey: 'zulip',
     requestedDisplayName: 'Mobile endpoint',
-    locator: { realmUrl: 'https://research.example' }
+    locator: { realmId: 'research.example' }
   })
   const pending = await fixture.connection.pollChallenge({ challengeId: begun.challengeId })
 
-  assert.equal(begun.challengeId, BINDING_REQUEST_ID)
-  assert.equal(begun.pairingCode, 'sciforge-pair PAIR-2026-TEST')
+  assert.equal(begun.challengeId, CHALLENGE_ID)
+  assert.equal(begun.pairingCode, `/bind SF1.${'c'.repeat(32)}.pairing-code`)
   assert.deepEqual(pending, {
     status: 'pending',
     expiresAt: '2099-08-15T09:00:00.000Z',
     retryAfterSeconds: 7
   })
   const durablePoll = fixture.secrets.get('pairing-poll') ?? ''
-  assert.equal(durablePoll.includes(BINDING_REQUEST_ID), true)
+  assert.equal(durablePoll.includes(CHALLENGE_ID), true)
+  assert.equal(durablePoll.includes(POLL_SECRET), true)
   assert.equal(durablePoll.includes(OIDC_TOKEN), false)
   assert.deepEqual(credentials, [undefined, OIDC_TOKEN, OIDC_TOKEN])
 })
@@ -96,7 +99,7 @@ test('C fails closed when A OIDC or Device enrollment is unavailable', async () 
   await assert.rejects(
     withoutOidc.connection.startChallenge({
       providerKey: 'zulip', requestedDisplayName: 'Phone',
-      locator: { realmUrl: 'https://research.example' }
+      locator: { realmId: 'research.example' }
     }),
     /OIDC access token is unavailable/u
   )
@@ -106,7 +109,7 @@ test('C fails closed when A OIDC or Device enrollment is unavailable', async () 
   await withoutDevice.connection.activate()
   await assert.rejects(
     withoutDevice.connection.registerAgent({
-      displayName: 'Desktop', nodeType: 'desktop', capabilities: []
+      displayName: 'Desktop', nodeType: 'desktop'
     }),
     /no enrolled A Device/u
   )
@@ -255,7 +258,7 @@ test('C clears the previous Cloud authority only when the configured base URL ch
   assert.equal(fixture.store.snapshot().outbox.length, 0)
 })
 
-test('C registers the A Device-backed Agent and advertises B capabilities', async (context) => {
+test('C registers one Device-backed Agent and derives its capabilities from the Runtime', async (context) => {
   const fixture = await connectionFixture({ oidc: true, user: true, device: true })
   context.after(() => fixture.connection.dispose())
   const requests: RestRequest[] = []
@@ -313,9 +316,9 @@ test('C registers the A Device-backed Agent and advertises B capabilities', asyn
   await fixture.connection.activate()
 
   const agent = await fixture.connection.registerAgent({
-    displayName: 'Desktop', nodeType: 'desktop', capabilities: ['workspace.read']
+    displayName: 'Desktop', nodeType: 'desktop'
   })
-  await fixture.connection.setBCCapabilities(true)
+  await fixture.connection.setProjectRuntimeAvailable(true)
 
   assert.equal(agent.agentId, TEST_IDS.agentId)
   assert.equal(fixture.secrets.get(COLLABORATION_DEVICE_CREDENTIAL_KEY), DEVICE_CREDENTIAL)
@@ -328,11 +331,11 @@ test('C registers the A Device-backed Agent and advertises B capabilities', asyn
   ))
   assert.equal(heartbeats.length >= 2, true)
   assert.deepEqual(heartbeats.at(-1)?.capabilities, [
-    'agent.execute', 'project.coordinator.v1', 'project.worker.v1', 'workspace.read'
+    'runtime.agent.execute', 'runtime.file.change', 'sciforge.project-runtime.v1'
   ])
   assert.equal(profiles.length >= 2, true)
   assert.deepEqual(profiles.at(-1)?.profile.capabilities.map((item) => item.capabilityId), [
-    'agent.execute', 'project.coordinator.v1', 'project.worker.v1', 'workspace.read'
+    'runtime.agent.execute', 'runtime.file.change', 'sciforge.project-runtime.v1'
   ])
   assert.equal((await fixture.settings.read()).settings?.capabilityProfileRevision, 2)
   assert.equal((await fixture.settings.read()).settings?.pendingCapabilityProfileReport, undefined)
@@ -428,7 +431,7 @@ test('C recovers one-time Agent credentials after registration and rotation resp
 
   await fixture.connection.activate()
   const recovered = await fixture.connection.registerAgent({
-    displayName: 'Desktop', nodeType: 'desktop', capabilities: ['workspace.read']
+    displayName: 'Desktop', nodeType: 'desktop'
   })
 
   assert.equal(registrations.length, 2)
@@ -492,10 +495,14 @@ test('C replays an uncertain capability report with the exact durable payload', 
   assert.ok((await fixture.settings.read()).settings?.pendingCapabilityProfileReport)
   await fixture.connection.applyConnectionAction({ action: 'recover' })
 
-  assert.equal(reports.length, 2)
+  assert.equal(reports.length, 3)
   assert.deepEqual(reports[1], reports[0])
+  assert.equal(reports[2]?.expectedProfileRevision, 1)
+  assert.deepEqual(reports[2]?.profile.capabilities.map(({ capabilityId }) => capabilityId), [
+    'runtime.agent.execute', 'runtime.file.change'
+  ])
   assert.equal((await fixture.settings.read()).settings?.pendingCapabilityProfileReport, undefined)
-  assert.equal((await fixture.settings.read()).settings?.capabilityProfileRevision, 1)
+  assert.equal((await fixture.settings.read()).settings?.capabilityProfileRevision, 2)
 })
 
 test('C keeps Agent liveness online when durable Inbox work must be retried', async (context) => {
@@ -555,7 +562,7 @@ test('C keeps Agent liveness online when durable Inbox work must be retried', as
 
   await fixture.connection.activate()
   await inboxAttempted
-  await fixture.connection.setBCCapabilities(true)
+  await fixture.connection.setProjectRuntimeAvailable(true)
   fixture.connection.wake()
   await new Promise<void>((resolve) => setImmediate(resolve))
 
@@ -646,7 +653,22 @@ async function connectionFixture(options: Readonly<{
       wake: () => undefined
     } as unknown as DurableCloudOutbox,
     createCloudClient: () => client,
-    inboxHandler: options.inboxHandler ?? { handle: async () => undefined }
+    inboxHandler: options.inboxHandler ?? { handle: async () => undefined },
+    runtimeCapabilities: async () => ({
+      runtimeId: 'codex',
+      capabilities: [
+        {
+          capabilityId: 'runtime.agent.execute',
+          evidence: 'detected',
+          summary: 'Canonical test Runtime is available.'
+        },
+        {
+          capabilityId: 'runtime.file.change',
+          evidence: 'detected',
+          summary: 'Test Runtime file changes are available.'
+        }
+      ]
+    })
   })
   return { connection, client, secrets, settings, store }
 }
@@ -674,7 +696,7 @@ function endpointCatalog(requestId: string): RestResponse {
       capabilities: {
         textMessages: true, stableLocators: true, eventCursor: true,
         locatorRename: true, locatorMove: true, locatorDiscovery: true,
-        identityChallenge: true
+        identityChallenge: true, directMessages: true
       },
       onboarding: {
         realmLabel: 'Realm', accountLabel: 'Account',

@@ -34,7 +34,6 @@ import {
 } from './identity.js'
 import {
   agentRegisterCommandSchema,
-  pairingBegunResponseSchema,
   restRequestSchema,
   restResponseSchema
 } from './protocol.js'
@@ -250,7 +249,7 @@ describe('strict Zulip binding contracts', () => {
     }).success).toBe(false)
   })
 
-  it('models begin, confirm, list, and revoke without User credential issuance', () => {
+  it('models begin, confirm, list, revoke, and the canonical pairing verification response', () => {
     const fixture = createZulipBindingFixture()
     const identity = externalIdentitySchema.parse(externalIdentityFixture(fixture))
     expect(zulipBindingBeginResponseSchema.parse(fixture.beginResponse)).toEqual(fixture.beginResponse)
@@ -264,20 +263,29 @@ describe('strict Zulip binding contracts', () => {
     expect(externalIdentityRevokeRequestSchema.safeParse({
       externalIdentityId: identity.externalIdentityId
     }).success).toBe(false)
-    expect(pairingBegunResponseSchema.safeParse({
+    expect(restResponseSchema.safeParse({
+      protocolVersion: '1.0',
+      requestId: 'req_identity_pairing_0001',
+      type: 'pairing.begun',
+      challengeId: 'chl_123456789012',
+      challengeCode: 'TESTCODE1234',
+      pollSecret: 'test-poll-secret'.padEnd(32, '0'),
+      expiresAt: fixture.beginResponse.expiresAt
+    }).success).toBe(true)
+    expect(restResponseSchema.safeParse({
       protocolVersion: '1.0',
       requestId: 'req_identity_pairing_0001',
       type: 'pairing.begun',
       ...fixture.beginResponse
-    }).success).toBe(true)
+    }).success).toBe(false)
     expect(restResponseSchema.safeParse({
       protocolVersion: '1.0',
       requestId: 'req_identity_pairing_0001',
       type: 'pairing.verified',
       userId: fixture.actor.userId,
       humanEndpointId,
-      userCredential: 'legacy-user-credential-must-not-exist'
-    }).success).toBe(false)
+      userCredential: 'pairing-user-credential'.padEnd(32, '0')
+    }).success).toBe(true)
   })
 
   it('redacts binding codes, nonces, and their digests', () => {

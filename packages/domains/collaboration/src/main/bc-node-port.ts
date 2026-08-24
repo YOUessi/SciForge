@@ -7,6 +7,7 @@ import {
 
 export const COLLABORATION_BC_NODE_SERVICE_ID = 'collaboration.bc-node' as const
 export const COLLABORATION_BC_NODE_CONTRACT_VERSION = '1.1.0' as const
+export const SCIFORGE_PROJECT_RUNTIME_CAPABILITY_ID = 'sciforge.project-runtime.v1' as const
 
 type BCCloudRequestType =
   | 'project.coordination_view.get'
@@ -81,7 +82,7 @@ export type CollaborationBCNodePortOptions = Readonly<{
   execute(request: CollaborationBCCloudRequest): Promise<RestResponse>
   executeAsOwner(request: CollaborationBCOwnerCloudRequest): Promise<RestResponse>
   wake(): void
-  registrationChanged(enabled: boolean): void
+  projectRuntimeChanged(available: boolean): void
 }>
 
 export class CollaborationBCNodePortImpl implements CollaborationBCNodePort {
@@ -92,14 +93,14 @@ export class CollaborationBCNodePortImpl implements CollaborationBCNodePort {
   register(handler: BCInboxHandler): () => void {
     if (this.handler) throw new Error('A B/C inbox handler is already registered.')
     this.handler = handler
-    this.options.registrationChanged(true)
+    this.options.projectRuntimeChanged(true)
     let registered = true
     return () => {
       if (!registered) return
       registered = false
       if (this.handler !== handler) return
       this.handler = null
-      this.options.registrationChanged(false)
+      this.options.projectRuntimeChanged(false)
     }
   }
 

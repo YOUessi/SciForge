@@ -12,11 +12,17 @@ import {
   projectCoordinatorTaskInterventionOutputSchema,
   projectCoordinatorWorkspaceReadInputSchema,
   projectCoordinatorWorkspaceSchema,
+  projectWorkerAdmissionModeUpdateInputSchema,
+  projectWorkerAdmissionModeUpdateOutputSchema,
+  projectWorkerTaskDecisionInputSchema,
+  projectWorkerTaskDecisionOutputSchema,
   type ProjectCoordinatorHumanAnswerInput,
   type ProjectCoordinatorProjectResumeInput,
   type ProjectCoordinatorRecordReviewInput,
   type ProjectCoordinatorTaskInterventionInput,
-  type ProjectCoordinatorWorkspace
+  type ProjectCoordinatorWorkspace,
+  type ProjectWorkerAdmissionModeUpdateInput,
+  type ProjectWorkerTaskDecisionInput
 } from '../contract.js'
 
 const contracts = Object.freeze({
@@ -49,6 +55,18 @@ const contracts = Object.freeze({
     effect: 'external-write' as const,
     inputSchema: projectCoordinatorTaskInterventionInputSchema,
     outputSchema: projectCoordinatorTaskInterventionOutputSchema
+  }),
+  workerTaskDecision: Object.freeze({
+    actionId: PROJECT_COORDINATOR_CAPABILITY_IDS.workerTaskDecision,
+    effect: 'external-write' as const,
+    inputSchema: projectWorkerTaskDecisionInputSchema,
+    outputSchema: projectWorkerTaskDecisionOutputSchema
+  }),
+  workerAdmissionModeUpdate: Object.freeze({
+    actionId: PROJECT_COORDINATOR_CAPABILITY_IDS.workerAdmissionModeUpdate,
+    effect: 'external-write' as const,
+    inputSchema: projectWorkerAdmissionModeUpdateInputSchema,
+    outputSchema: projectWorkerAdmissionModeUpdateOutputSchema
   })
 })
 
@@ -60,6 +78,8 @@ export type ProjectCoordinatorRendererClient = Readonly<{
   reviewRecord(input: ProjectCoordinatorRecordReviewInput): Promise<z.infer<typeof projectCoordinatorRecordReviewOutputSchema>>
   resumeProject(input: ProjectCoordinatorProjectResumeInput): Promise<z.infer<typeof projectCoordinatorProjectResumeOutputSchema>>
   requestTaskIntervention(input: ProjectCoordinatorTaskInterventionInput): Promise<z.infer<typeof projectCoordinatorTaskInterventionOutputSchema>>
+  decideWorkerTask(input: ProjectWorkerTaskDecisionInput): Promise<z.infer<typeof projectWorkerTaskDecisionOutputSchema>>
+  updateWorkerAdmissionMode(input: ProjectWorkerAdmissionModeUpdateInput): Promise<z.infer<typeof projectWorkerAdmissionModeUpdateOutputSchema>>
 }>
 
 export function createProjectCoordinatorRendererClient(
@@ -73,7 +93,9 @@ export function createProjectCoordinatorRendererClient(
     answerHumanRequest: (input) => invoker.invoke(contracts.humanAnswer, input, CONFIRMED),
     reviewRecord: (input) => invoker.invoke(contracts.recordReview, input, CONFIRMED),
     resumeProject: (input) => invoker.invoke(contracts.projectResume, input, CONFIRMED),
-    requestTaskIntervention: (input) => invoker.invoke(contracts.taskIntervention, input, CONFIRMED)
+    requestTaskIntervention: (input) => invoker.invoke(contracts.taskIntervention, input, CONFIRMED),
+    decideWorkerTask: (input) => invoker.invoke(contracts.workerTaskDecision, input, CONFIRMED),
+    updateWorkerAdmissionMode: (input) => invoker.invoke(contracts.workerAdmissionModeUpdate, input, CONFIRMED)
   })
 }
 

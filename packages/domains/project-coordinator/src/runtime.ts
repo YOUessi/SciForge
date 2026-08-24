@@ -33,9 +33,12 @@ import {
   type ProjectCoordinatorProjectResume,
   type ProjectCoordinatorRecordReview,
   type ProjectCoordinatorTaskIntervention,
-  type ProjectCoordinatorWorkspace
+  type ProjectCoordinatorWorkspace,
+  type ProjectWorkerAdmissionModeUpdate,
+  type ProjectWorkerTaskDecision
 } from './contract.js'
 import { validateTaskResultRecord } from './project-completion.js'
+import { WorkerAdmissionSettings } from './worker-admission-settings.js'
 import { ManualRecoveryRequiredError, WorkerRunner } from './worker-runner.js'
 
 export type BCRuntimeStatus = Readonly<{
@@ -45,6 +48,8 @@ export type BCRuntimeStatus = Readonly<{
   agentId?: string
   runningWorkerExecutions: number
   pendingWorkerExecutions: number
+  offeredWorkerExecutions: number
+  workerAdmissionMode: 'manual' | 'automatic'
   pendingCoordinatorPlans: number
 }>
 
@@ -54,6 +59,7 @@ export type BCRuntimeOptions = Readonly<{
   coordinatorPlans: FileCoordinatorPlanStore
   coordinator: Coordinator
   workerRunner: WorkerRunner
+  workerAdmissionSettings?: Pick<WorkerAdmissionSettings, 'mode' | 'setMode'>
   plannerFor(message: AgentInboxMessage): AgentCoordinatorPlanner
   now?: () => Date
   confirmationTtlMs?: number
@@ -75,12 +81,17 @@ export class BCRuntime {
   private readonly workerRetryDelayMs: number
   private readonly coordinatorRetryDelayMs: number
   private coordinatorRecovery: Promise<void> | null = null
+  private readonly workerAdmissionSettings: Pick<WorkerAdmissionSettings, 'mode' | 'setMode'>
 
   constructor(private readonly options: BCRuntimeOptions) {
     this.now = options.now ?? (() => new Date())
     this.confirmationTtlMs = options.confirmationTtlMs ?? 24 * 60 * 60 * 1_000
     this.workerRetryDelayMs = options.workerRetryDelayMs ?? 15_000
     this.coordinatorRetryDelayMs = options.coordinatorRetryDelayMs ?? 15_000
+    this.workerAdmissionSettings = options.workerAdmissionSettings ?? {
+      mode: async () => 'manual',
+      setMode: async (mode) => mode
+    }
     if (!Number.isSafeInteger(this.confirmationTtlMs) || this.confirmationTtlMs <= 0) {
       throw new Error('Coordinator confirmation TTL must be a positive integer.')
     }
@@ -105,8 +116,20 @@ export class BCRuntime {
     this.unregister = this.options.node.register((message, signal) => (
       this.enqueue(message, AbortSignal.any([signal, controller.signal]))
     ))
+    const admissionMode = await this.workerAdmissionSettings.mode()
     for (const entry of await this.options.journal.entries()) {
-      if (entry.phase === 'succeeded' || entry.phase === 'failed' || entry.phase === 'manual_recovery') continue
+      if (entry.phase === 'offered') {
+        if (admissionMode === 'automatic') {
+          await this.acceptWorkerTask(entry.taskId, entry.executionId).catch((error) => {
+            this.options.log?.('warn', `Automatic Worker admission failed: ${safeError(error)}`)
+          })
+        }
+        continue
+      }
+      if (
+        entry.phase === 'succeeded' || entry.phase === 'failed' || entry.phase === 'rejected' ||
+        entry.phase === 'manual_recovery'
+      ) continue
       this.startWorker(entry.taskId, entry.executionId)
     }
     await this.resumeCoordinatorPlans()
@@ -134,10 +157,11 @@ export class BCRuntime {
   }
 
   async status(): Promise<BCRuntimeStatus> {
-    const [principal, workerEntries, plans] = await Promise.all([
+    const [principal, workerEntries, plans, workerAdmissionMode] = await Promise.all([
       this.options.node.current().catch(() => undefined),
       this.options.journal.entries(),
-      this.options.coordinatorPlans.list()
+      this.options.coordinatorPlans.list(),
+      this.workerAdmissionSettings.mode()
     ])
     return {
       active: this.unregister !== null,
@@ -146,17 +170,34 @@ export class BCRuntime {
       ...(principal ? { agentId: principal.agentId } : {}),
       runningWorkerExecutions: this.workers.size,
       pendingWorkerExecutions: workerEntries.filter((entry) => (
-        entry.phase !== 'succeeded' && entry.phase !== 'failed' && entry.phase !== 'manual_recovery'
+        entry.phase !== 'succeeded' && entry.phase !== 'failed' && entry.phase !== 'rejected' &&
+        entry.phase !== 'manual_recovery'
       )).length,
+      offeredWorkerExecutions: workerEntries.filter((entry) => entry.phase === 'offered').length,
+      workerAdmissionMode,
       pendingCoordinatorPlans: plans.filter((plan) => plan.state !== 'completed').length
     }
   }
 
   async workspace(projectId?: string): Promise<ProjectCoordinatorWorkspace> {
-    const [runtime, plans] = await Promise.all([
+    const [runtime, plans, workerEntries] = await Promise.all([
       this.status(),
-      this.options.coordinatorPlans.list()
+      this.options.coordinatorPlans.list(),
+      this.options.journal.entries()
     ])
+    const workerTasks = await Promise.all(workerEntries.map(async (entry) => {
+      const task = await this.options.workerRunner.inspectTask(entry.taskId).catch(() => undefined)
+      return {
+        ...(entry.projectId || task?.projectId ? { projectId: entry.projectId ?? task!.projectId } : {}),
+        taskId: entry.taskId,
+        executionId: entry.executionId,
+        phase: entry.phase,
+        updatedAt: entry.updatedAt,
+        ...(task ? { task } : {}),
+        currentExecution: task?.executionId === entry.executionId,
+        ...(entry.recoveryReason ? { recoveryReason: entry.recoveryReason } : {})
+      }
+    }))
     const projectIds = [...new Set([
       ...(projectId ? [projectId] : []),
       ...plans.map((record) => record.plan.projectId)
@@ -222,7 +263,25 @@ export class BCRuntime {
         unavailableProjects.push({ projectId: id, message: safeError(error) })
       }
     }
-    return projectCoordinatorWorkspaceSchema.parse({ runtime, projects, unavailableProjects })
+    return projectCoordinatorWorkspaceSchema.parse({ runtime, workerTasks, projects, unavailableProjects })
+  }
+
+  async decideWorkerTask(input: ProjectWorkerTaskDecision): Promise<Task> {
+    const task = input.decision === 'accepted'
+      ? await this.options.workerRunner.acceptOffer(input.taskId, input.executionId)
+      : await this.options.workerRunner.rejectOffer(input.taskId, input.executionId)
+    if (input.decision === 'accepted') this.startWorker(input.taskId, input.executionId)
+    this.options.node.wake()
+    return task
+  }
+
+  async updateWorkerAdmissionMode(input: ProjectWorkerAdmissionModeUpdate): Promise<'manual' | 'automatic'> {
+    const mode = await this.workerAdmissionSettings.setMode(input.mode)
+    if (mode === 'automatic') {
+      const offers = (await this.options.journal.entries()).filter((entry) => entry.phase === 'offered')
+      for (const offer of offers) await this.acceptWorkerTask(offer.taskId, offer.executionId)
+    }
+    return mode
   }
 
   async createProject(input: ProjectCoordinatorProjectCreate, invocationId: string): Promise<Project> {
@@ -335,8 +394,14 @@ export class BCRuntime {
     }
     const payload = message.payload
     if (payload.type === 'task.offered') {
-      await this.options.workerRunner.queue(payload.taskId, payload.executionId)
-      this.startWorker(payload.taskId, payload.executionId)
+      await this.options.workerRunner.offer(
+        payload.projectId,
+        payload.taskId,
+        payload.executionId
+      )
+      if (await this.workerAdmissionSettings.mode() === 'automatic') {
+        await this.acceptWorkerTask(payload.taskId, payload.executionId)
+      }
       return { status: 'completed' }
     }
     if (payload.type === 'task.cancelled') {
@@ -534,6 +599,11 @@ export class BCRuntime {
         if (this.workers.get(key)?.work === work) this.workers.delete(key)
       })
     this.workers.set(key, { controller, work })
+  }
+
+  private async acceptWorkerTask(taskId: string, executionId: string): Promise<void> {
+    await this.options.workerRunner.acceptOffer(taskId, executionId)
+    this.startWorker(taskId, executionId)
   }
 
   private async runWorkerUntilSettled(

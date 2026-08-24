@@ -12,6 +12,14 @@ describe('agent execution host contract', () => {
   it('accepts bounded process-neutral execution options and cancellation', async () => {
     const controller = new AbortController()
     const host: DomainMainAgentExecutionHost = {
+      capabilities: async () => ({
+        runtimeId: 'codex',
+        capabilities: [{
+          capabilityId: 'runtime.agent.execute',
+          evidence: 'detected',
+          summary: 'Canonical Runtime is available.'
+        }]
+      }),
       run: async (request) => ({
         runtimeId: request.runtimeId ?? 'codex',
         threadId: request.threadId ?? 'thread-1',
@@ -20,6 +28,16 @@ describe('agent execution host contract', () => {
         text: `${request.runtimeId}:${request.mode ?? 'agent'}`,
       })
     }
+
+    assert.ok(host.capabilities)
+    assert.deepEqual(await host.capabilities(), {
+      runtimeId: 'codex',
+      capabilities: [{
+        capabilityId: 'runtime.agent.execute',
+        evidence: 'detected',
+        summary: 'Canonical Runtime is available.'
+      }]
+    })
 
     const request = domainMainAgentExecutionRequestSchema.parse({
       runtimeId: 'codex',

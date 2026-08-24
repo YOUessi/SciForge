@@ -30,6 +30,10 @@ import {
   projectCoordinatorTaskInterventionOutputSchema,
   projectCoordinatorWorkspaceReadInputSchema,
   projectCoordinatorWorkspaceSchema,
+  projectWorkerAdmissionModeUpdateInputSchema,
+  projectWorkerAdmissionModeUpdateOutputSchema,
+  projectWorkerTaskDecisionInputSchema,
+  projectWorkerTaskDecisionOutputSchema,
   workerManualRecoveryFailInputSchema,
   workerManualRecoveryFailOutputSchema
 } from './contract.js'
@@ -51,6 +55,7 @@ import { MockContentSpacePort } from './mock-content-space.js'
 import { AgentRuntimeTerminalError, type AgentRuntimePort } from './ports.js'
 import { BCRuntime, type BCRuntimeOptions } from './runtime.js'
 import { WorkerRunner } from './worker-runner.js'
+import { WorkerAdmissionSettings } from './worker-admission-settings.js'
 
 export { Coordinator } from './coordinator.js'
 export { AgentCoordinatorPlanner } from './coordinator-planner.js'
@@ -104,7 +109,9 @@ type ProjectCoordinatorHost = DomainMainHost & Readonly<{
 export function createDomainMainEntry<CapabilityDefinition = unknown>(
   host: ProjectCoordinatorHost
 ): TrustedDomainProcessEntryInput<MainContribution<CapabilityDefinition>> {
-  if (!host.internalServices) throw new Error('B requires Host service mediation for C.')
+  if (!host.internalServices || !host.packageSettings) {
+    throw new Error('B requires Host service mediation and package-scoped settings.')
+  }
   let runtime: BCRuntime | null = null
   const createRuntime = host.createBCRuntime ?? ((options) => new BCRuntime(options))
   const lifecycle: DomainMainRuntimeLifecycleContribution = Object.freeze({
@@ -135,12 +142,14 @@ export function createDomainMainEntry<CapabilityDefinition = unknown>(
         contentSpace: productionMockContentSpace(),
         agentRuntime: hostAgentRuntime(context.agentExecution)
       })
+      const workerAdmissionSettings = new WorkerAdmissionSettings(host.packageSettings!)
       const owned = createRuntime({
         node,
         journal,
         coordinatorPlans: new FileCoordinatorPlanStore(coordinatorPlanStatePath(context.userDataDir)),
         coordinator: new Coordinator(cloud, principal, journal),
         workerRunner,
+        workerAdmissionSettings,
         plannerFor: (message) => new AgentCoordinatorPlanner(context.agentExecution!, message),
         log: (level, message) => context.log({ level, message })
       })
@@ -181,6 +190,8 @@ export function createProjectCoordinatorCapabilityFactory<CapabilityDefinition>(
     | 'reviewProjectRecord'
     | 'resumeProject'
     | 'requestTaskIntervention'
+    | 'decideWorkerTask'
+    | 'updateWorkerAdmissionMode'
     | 'failManualRecovery'
     | 'retryFailedTask'
   >
@@ -355,6 +366,44 @@ export function createProjectCoordinatorCapabilityFactory<CapabilityDefinition>(
               )
             }
           }
+        }
+      }),
+      options.defineCapability({
+        id: PROJECT_COORDINATOR_CAPABILITY_IDS.workerTaskDecision,
+        version: '1.0.0',
+        title: 'Accept or reject an offered Worker Task',
+        description: 'Uses the current local Agent identity to accept or reject one exact offered Task execution before AgentRuntime starts.',
+        audiences: ['ui', 'agent'],
+        scope: 'global',
+        effect: 'external-write',
+        approval: 'confirmation',
+        concurrency: { revision: 'none', idempotency: 'required' },
+        tags: ['project', 'worker', 'task', 'admission'],
+        inputSchema: projectWorkerTaskDecisionInputSchema,
+        outputSchema: projectWorkerTaskDecisionOutputSchema,
+        handler: async (rawInput, context) => {
+          const input = projectWorkerTaskDecisionInputSchema.parse(rawInput)
+          context.assertPrincipalCurrent()
+          return { output: { task: await options.getRuntime().decideWorkerTask(input) } }
+        }
+      }),
+      options.defineCapability({
+        id: PROJECT_COORDINATOR_CAPABILITY_IDS.workerAdmissionModeUpdate,
+        version: '1.0.0',
+        title: 'Configure local Worker Task admission',
+        description: 'Changes only this SciForge installation between manual Task admission and explicit unattended automatic admission.',
+        audiences: ['ui'],
+        scope: 'global',
+        effect: 'external-write',
+        approval: 'confirmation',
+        concurrency: { revision: 'none', idempotency: 'required' },
+        tags: ['project', 'worker', 'admission', 'settings'],
+        inputSchema: projectWorkerAdmissionModeUpdateInputSchema,
+        outputSchema: projectWorkerAdmissionModeUpdateOutputSchema,
+        handler: async (rawInput, context) => {
+          const input = projectWorkerAdmissionModeUpdateInputSchema.parse(rawInput)
+          context.assertPrincipalCurrent()
+          return { output: { mode: await options.getRuntime().updateWorkerAdmissionMode(input) } }
         }
       }),
       options.defineCapability({

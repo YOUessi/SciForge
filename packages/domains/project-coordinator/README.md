@@ -10,6 +10,9 @@ map.
 ## Responsibilities
 
 - Read A's authoritative Project coordination view and capability directory.
+- Treat Coordinator and Worker as Project/Task assignments of one Agent, not
+  account types. The same runtime may coordinate one Project and execute a Task
+  in another Project concurrently.
 - Use the Host Agent Runtime to turn a Project goal into a structured Plan,
   Task proposals, Worker recommendations, and recommendation reasons.
 - Route owner-governed decisions through A `HumanNeeded` and immutable
@@ -17,6 +20,10 @@ map.
   or completing governed work.
 - Run assigned Tasks locally through the Worker Runner while keying locks,
   recovery, and journal state by `(taskId, executionId)`.
+- Persist each Task offer before Inbox ACK. Desktop installations default to
+  informed manual accept/reject in the Worker Task panel; an unattended node
+  can explicitly persist automatic admission without changing its account or
+  advertised Runtime capabilities.
 - Recheck the current A execution fence before progress, ResourceRef, and
   terminal writes; replay an uncertain A write only with the same idempotency
   key and payload.
@@ -28,12 +35,19 @@ map.
 Project creation follows the canonical Agent Runtime natural-language
 capability. B does not ship or retain a second manual Project-creation form.
 
-The optional B renderer is a view and decision surface for Project state, Plan,
-members and Workers, recommendation reasons, HumanNeeded requests, Tasks,
-Project Records, and close-out state. It does not become a second source of
+The optional B renderer is a view and decision surface for offered Worker
+Tasks, Project state, Plan, members and Workers, recommendation reasons,
+HumanNeeded requests, Tasks, Project Records, and close-out state. It does not become a second source of
 Project or Task truth. The Project owner remains the human decision-maker for
 initial dispatch, reassignment or cancellation, result acceptance, and final
 close-out.
+
+Agent registration has no role selector and no manual capability checklist.
+C reads the active Host Runtime capability snapshot, reports it to A, and adds
+the installed `sciforge.project-runtime.v1` protocol capability automatically.
+B injects that protocol requirement into every Task proposal and uses A's
+authoritative directory for selection; role and capability state cannot drift
+from the runtime that will execute the Task.
 
 ## A/C/E Boundaries
 
@@ -56,8 +70,8 @@ stale-execution fencing, cancellation, and recovery boundaries.
 
 ## Verification Snapshot
 
-- B package tests: 53 passed.
-- C package tests: 47 passed.
+- B package tests: 62 passed.
+- C package tests: 82 passed.
 - Generated domain composition freshness check: passed.
 - Capability governance check: passed.
 

@@ -4,6 +4,7 @@ import { dirname } from 'node:path'
 import type { AgentRunResult, BCloudRequest } from './ports.js'
 
 export type WorkerPhase =
+  | 'offered'
   | 'queued'
   | 'inputs_ready'
   | 'agent_started'
@@ -14,9 +15,11 @@ export type WorkerPhase =
   | 'terminal_queued'
   | 'succeeded'
   | 'failed'
+  | 'rejected'
   | 'manual_recovery'
 
 export type WorkerJournalEntry = Readonly<{
+  projectId?: string
   taskId: string
   executionId: string
   phase: WorkerPhase
@@ -61,6 +64,29 @@ export class FileWorkerJournal {
       state.journal[key] = structuredClone(queued)
     })
     return structuredClone(queued)
+  }
+
+  async offer(
+    projectId: string,
+    taskId: string,
+    executionId: string,
+    updatedAt: string
+  ): Promise<WorkerJournalEntry> {
+    let offered!: WorkerJournalEntry
+    await this.mutate((state) => {
+      const key = workerKey(taskId, executionId)
+      const existing = state.journal[key]
+      if (existing) {
+        if (existing.projectId !== projectId) {
+          throw new Error('Worker offer Project identity is immutable.')
+        }
+        offered = existing
+        return
+      }
+      offered = { projectId, taskId, executionId, phase: 'offered', updatedAt }
+      state.journal[key] = structuredClone(offered)
+    })
+    return structuredClone(offered)
   }
 
   async entries(): Promise<readonly WorkerJournalEntry[]> {

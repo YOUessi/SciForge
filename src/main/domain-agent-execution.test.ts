@@ -8,6 +8,54 @@ type ExecutionRuntime = Parameters<typeof createDomainAgentExecutionHost>[0]['ru
 type LifecycleListener = Parameters<AgentRuntimeHost['subscribeTurnLifecycle']>[0]
 
 describe('domain Agent execution Host', () => {
+  it('projects only capabilities reported by the active Runtime', async () => {
+    const runtime = fakeRuntime()
+    const execution = createDomainAgentExecutionHost({
+      runtime,
+      defaultRuntimeId: () => 'codex'
+    })
+    const readCapabilities = execution.capabilities
+    expect(readCapabilities).toBeTypeOf('function')
+    if (!readCapabilities) throw new Error('Expected the Host Runtime capability reader.')
+
+    await expect(readCapabilities()).resolves.toEqual({
+      runtimeId: 'codex',
+      capabilities: [
+        {
+          capabilityId: 'runtime.agent.execute',
+          evidence: 'detected',
+          summary: 'Canonical codex Agent Runtime is available.'
+        },
+        {
+          capabilityId: 'runtime.code-navigation',
+          evidence: 'detected',
+          summary: 'Host code navigation is available.'
+        },
+        {
+          capabilityId: 'runtime.command.execute',
+          evidence: 'detected',
+          summary: 'Runtime command execution is available.'
+        },
+        {
+          capabilityId: 'runtime.diagnostics',
+          evidence: 'detected',
+          summary: 'Runtime diagnostics are available.'
+        },
+        {
+          capabilityId: 'runtime.file.change',
+          evidence: 'detected',
+          summary: 'Runtime workspace file changes are available.'
+        },
+        {
+          capabilityId: 'runtime.model.tool-calling',
+          evidence: 'detected',
+          summary: 'Model tool calling is available.'
+        }
+      ]
+    })
+    expect(runtime.capabilities).toHaveBeenCalledWith('codex')
+  })
+
   it('continues the exact Session and preserves the stable directive identity', async () => {
     let listener: LifecycleListener | undefined
     const runtime = fakeRuntime({
@@ -92,6 +140,49 @@ describe('domain Agent execution Host', () => {
 
 function fakeRuntime(overrides: Partial<ExecutionRuntime> = {}): ExecutionRuntime {
   return {
+    capabilities: vi.fn(async () => ({
+      contractVersion: 1,
+      runtimeId: 'codex',
+      transport: 'jsonrpc_stdio',
+      events: { live: true, replayable: true, sequenced: true, delivery: 'ipc' },
+      threadMaterialization: 'after_first_user_message',
+      latency: { phaseEvents: true, firstTokenMetric: true, turnDurationMetric: true },
+      reasoning: { available: true, streaming: true, visibility: 'summary', source: 'runtime_summary' },
+      model: { inputModalities: ['text'], outputModalities: ['text'], supportsToolCalling: true },
+      tools: {
+        toolCalling: true,
+        commandExecution: { available: true },
+        fileChange: { available: true },
+        mcp: { available: false },
+        web: { available: false },
+        research: { available: false },
+        computerUse: { available: false },
+        codeNavigation: { available: true, readonly: true, operations: [], languages: [] },
+        skills: { available: false },
+        subagents: { available: false },
+        diagnostics: { available: true }
+      },
+      controls: {
+        interrupt: true,
+        steer: true,
+        approval: 'async',
+        userInput: 'async',
+        compact: 'noop',
+        fork: false,
+        review: false,
+        goals: false,
+        todos: false,
+        resumeSession: false
+      },
+      guard: { execution: 'observe' },
+      storage: {
+        guiOwnedThreads: true,
+        backendThreadIdStable: false,
+        usage: true,
+        attachments: { available: false },
+        memory: { available: false }
+      }
+    })),
     interruptTurn: vi.fn(async () => undefined),
     readThreadPage: vi.fn(async () => ({
       runtimeId: 'codex',

@@ -26,6 +26,10 @@ describe('AgentCoordinatorPlanner', () => {
     assert.equal(plan.projectId, PROJECT_ID)
     assert.equal(plan.basedOnProjectRevision, 7)
     assert.equal(plan.tasks[0]?.assigneeAgentId, AGENT_ID)
+    assert.deepEqual(plan.tasks[0]?.requiredCapabilities.capabilityIds, [
+      'runtime.file.change',
+      'sciforge.project-runtime.v1'
+    ])
     const prompt = execution.requests[0]?.prompt ?? ''
     assert.match(prompt, /JSON Schema/)
     assert.match(prompt, /"assigneeAgentId"/)
@@ -73,6 +77,7 @@ function fakeExecution(results: readonly DomainMainAgentExecutionResult[]): Read
   return {
     requests,
     host: {
+      capabilities: async () => ({ runtimeId: 'codex', capabilities: [] }),
       run: async (request) => {
         requests.push(request)
         const result = results[index++]
@@ -104,7 +109,7 @@ function validPlan(): string {
       completionCriteria: ['Return a structured result.'],
       dependencyTaskIds: [],
       requiredCapabilities: {
-        capabilityIds: ['project.worker.v1'],
+        capabilityIds: ['runtime.file.change'],
         vpnAccessIds: [],
         slurmClusterIds: [],
         requiredResourceRefIds: []

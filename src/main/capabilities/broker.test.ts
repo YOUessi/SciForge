@@ -1,11 +1,12 @@
 import { z } from 'zod'
 import { describe, expect, it, vi } from 'vitest'
 import type { PrincipalSnapshot } from '@sciforge/domain-sdk/principal'
-import type {
-  CapabilityAudience,
-  CapabilityCallerContextInput,
-  CapabilityInvocationRequest,
-  CapabilityResourceHandle
+import {
+  capabilityResourceChangeEventSchema,
+  type CapabilityAudience,
+  type CapabilityCallerContextInput,
+  type CapabilityInvocationRequest,
+  type CapabilityResourceHandle
 } from '../../shared/capability-broker'
 import { CapabilityBroker, CapabilityBrokerError } from './broker'
 import {
@@ -121,6 +122,49 @@ function issueDocument(
   })
 }
 
+describe('Capability resource change events', () => {
+  const baseEvent = {
+    id: 'event_abcdefghijklmnopqrstuvwxyz',
+    type: 'resource.changed' as const,
+    occurredAt: '2026-07-22T00:00:00.000Z',
+    resourceRef: 'res_abcdefghijklmnopqrstuvwxyz',
+    resourceKind: 'document',
+    beforeRevision: '1',
+    afterRevision: '2'
+  }
+
+  it('requires an explicit origin and accepts both valid event variants', () => {
+    expect(capabilityResourceChangeEventSchema.safeParse({
+      ...baseEvent,
+      actionId: 'document.annotation-upsert',
+      invocationId: 'missing-origin'
+    }).success).toBe(false)
+    expect(capabilityResourceChangeEventSchema.parse({
+      ...baseEvent,
+      origin: 'capability',
+      actionId: 'document.annotation-upsert',
+      invocationId: 'capability-invocation'
+    })).toMatchObject({ origin: 'capability' })
+    expect(capabilityResourceChangeEventSchema.parse({
+      ...baseEvent,
+      origin: 'provider'
+    })).toMatchObject({ origin: 'provider' })
+  })
+
+  it('keeps provider and capability causes structurally disjoint', () => {
+    expect(capabilityResourceChangeEventSchema.safeParse({
+      ...baseEvent,
+      origin: 'provider',
+      actionId: 'document.annotation-upsert',
+      invocationId: 'forged-provider-invocation'
+    }).success).toBe(false)
+    expect(capabilityResourceChangeEventSchema.safeParse({
+      ...baseEvent,
+      origin: 'capability'
+    }).success).toBe(false)
+  })
+})
+
 describe('CapabilityRegistry', () => {
   it('atomically binds wire metadata, Zod schemas, and one executable handler', () => {
     const handler = vi.fn(async () => ({ output: { text: 'ok' } }))
@@ -198,6 +242,136 @@ describe('CapabilityRegistry', () => {
       outputSchema: z.object({ ok: z.boolean() }).strict(),
       handler: async () => ({ output: { ok: true } })
     })).toThrow(/Principal transitions/)
+  })
+
+  it('allows approval-free Agent writes only under explicit resource authority', async () => {
+    const write = defineCapability({
+      id: 'external.resource-authorized-write',
+      version: '1',
+      title: 'Write an authorized external resource',
+      description: 'Exercises a bounded resource-authorized Agent write.',
+      audiences: ['agent'],
+      scope: 'resource',
+      resourceKinds: ['document'],
+      effect: 'external-write',
+      approval: 'none',
+      autonomousWrite: 'resource-authorized',
+      concurrency: { revision: 'none', idempotency: 'required' },
+      inputSchema: z.object({}).strict(),
+      outputSchema: z.object({ written: z.literal(true) }).strict(),
+      handler: async () => ({ output: { written: true as const }, changed: false })
+    })
+    const broker = new CapabilityBroker(new CapabilityRegistry([write]))
+    const resource = issueDocument(broker)
+
+    await expect(broker.invoke(agent, {
+      actionId: write.descriptor.id,
+      invocationId: 'resource-authorized-write-1',
+      resource,
+      input: {}
+    })).resolves.toMatchObject({
+      output: { written: true },
+      changed: false,
+      beforeRevision: '1',
+      afterRevision: '1'
+    })
+
+    const remove = defineCapability({
+      id: 'external.resource-authorized-remove',
+      version: '1',
+      title: 'Remove from an authorized external resource',
+      description: 'Exercises a bounded resource-authorized destructive Agent write.',
+      audiences: ['agent'],
+      scope: 'resource',
+      resourceKinds: ['document'],
+      effect: 'destructive',
+      approval: 'none',
+      autonomousWrite: 'resource-authorized',
+      concurrency: { revision: 'none', idempotency: 'required' },
+      inputSchema: z.object({}).strict(),
+      outputSchema: z.object({ removed: z.literal(true) }).strict(),
+      handler: async () => ({ output: { removed: true as const }, changed: false })
+    })
+    broker.registry.register(remove)
+    await expect(broker.invoke(agent, {
+      actionId: remove.descriptor.id,
+      invocationId: 'resource-authorized-remove-1',
+      resource,
+      input: {}
+    })).resolves.toMatchObject({ output: { removed: true }, changed: false })
+
+    const invalidBase = {
+      id: 'external.invalid-autonomous-write',
+      version: '1',
+      title: 'Invalid autonomous write',
+      description: 'Must not broaden autonomous writes beyond one Broker resource.',
+      audiences: ['agent'] as CapabilityAudience[],
+      effect: 'external-write' as const,
+      approval: 'none' as const,
+      autonomousWrite: 'resource-authorized' as const,
+      concurrency: { revision: 'none' as const, idempotency: 'required' as const },
+      inputSchema: z.object({}).strict(),
+      outputSchema: z.object({ written: z.literal(true) }).strict(),
+      handler: async () => ({ output: { written: true as const } })
+    }
+    expect(() => defineCapability({ ...invalidBase, scope: 'global' }))
+      .toThrow(/resource-scoped/iu)
+    expect(() => defineCapability({
+      ...invalidBase,
+      scope: 'global',
+      effect: 'destructive'
+    })).toThrow(/resource-scoped/iu)
+  })
+
+  it('projects only the exact Broker-resolved input resource into the active Host lease', async () => {
+    let broker!: CapabilityBroker
+    let activeLease: ReturnType<CapabilityBroker['currentInvocation']>
+    const write = defineCapability({
+      id: 'external.host-resource-lease',
+      version: '1',
+      title: 'Project the authorized resource lease',
+      description: 'Exposes the Host-private active lease only during exact resource dispatch.',
+      audiences: ['agent'],
+      scope: 'resource',
+      resourceKinds: ['document'],
+      effect: 'external-write',
+      approval: 'none',
+      autonomousWrite: 'resource-authorized',
+      concurrency: { revision: 'none', idempotency: 'required' },
+      inputSchema: z.object({}).strict(),
+      outputSchema: z.object({ written: z.literal(true) }).strict(),
+      handler: async () => {
+        activeLease = broker.currentInvocation()
+        return { output: { written: true as const }, changed: false }
+      }
+    })
+    broker = new CapabilityBroker(new CapabilityRegistry([write]))
+    const resource = issueDocument(broker, agent, { semanticRevision: 'lease-revision-1' })
+
+    await broker.invoke(agent, {
+      actionId: write.descriptor.id,
+      invocationId: 'host-resource-lease-1',
+      resource,
+      input: {}
+    })
+
+    expect(activeLease).toMatchObject({
+      actionId: write.descriptor.id,
+      invocationId: 'host-resource-lease-1',
+      effect: 'external-write',
+      approval: 'none',
+      approved: true,
+      scope: 'resource',
+      autonomousWrite: 'resource-authorized',
+      authorizedResource: {
+        resourceRef: expect.stringMatching(/^res_/u),
+        resourceKind: 'document',
+        workspaceId: agent.workspaceId,
+        semanticRevision: 'lease-revision-1'
+      }
+    })
+    expect(Object.isFrozen(activeLease?.authorizedResource)).toBe(true)
+    expect(broker.currentInvocation()).toBeUndefined()
   })
 
   it('enforces each Host Principal transition descriptor constraint independently', () => {
@@ -460,6 +634,33 @@ describe('CapabilityBroker', () => {
     expect(dispose).toHaveBeenCalledTimes(1)
     expect(() => broker.describeResourceRef(ui, issued.resourceRef))
       .toThrow(expect.objectContaining({ code: 'resource_ref_retired' }))
+  })
+
+  it('projects an authorized handle to its opaque reference without observing provider state', () => {
+    const observe = vi.fn(async () => ({ state: { title: 'Paper' }, semanticRevision: '1' }))
+    const broker = new CapabilityBroker(new CapabilityRegistry())
+    const issued = broker.issueResource(agent, {
+      resourceId: 'local-handle-projection',
+      resourceKind: 'document',
+      workspaceId: agent.workspaceId,
+      audiences: ['agent'],
+      semanticRevision: '1',
+      observe
+    })
+
+    expect(broker.describeResourceHandle(agent, issued.resource)).toEqual({
+      resourceRef: issued.resourceRef
+    })
+    expect(observe).not.toHaveBeenCalled()
+    expect(() => broker.describeResourceHandle(
+      { ...agent, workspaceId: 'workspace-2' },
+      issued.resource
+    )).toThrow(expect.objectContaining({ code: 'resource_scope_mismatch' }))
+    expect(() => broker.describeResourceHandle(agent, {
+      ...issued.resource,
+      token: `cap_${'f'.repeat(32)}`
+    })).toThrow(expect.objectContaining({ code: 'invalid_resource_handle' }))
+    expect(observe).not.toHaveBeenCalled()
   })
 
   it('gives long-running handlers a Host-only live Principal reauthorization closure', async () => {
@@ -812,10 +1013,12 @@ describe('CapabilityBroker', () => {
 
   it('rejects rebinding one live resource identity to different provider callbacks', () => {
     const broker = new CapabilityBroker(new CapabilityRegistry([readCapability()]))
+    const subscribeChanges = () => () => undefined
     const registration = {
       resourceId: 'stable-document',
       resourceKind: 'document',
       semanticRevision: '1',
+      subscribeChanges,
       observe: async () => ({
         state: { title: 'Stable document' },
         semanticRevision: '1'
@@ -830,9 +1033,229 @@ describe('CapabilityBroker', () => {
         semanticRevision: '1'
       })
     })).toThrow(expect.objectContaining({ code: 'resource_registration_conflict' }))
+    expect(() => broker.issueResource(ui, {
+      ...registration,
+      subscribeChanges: () => () => undefined
+    })).toThrow(expect.objectContaining({ code: 'resource_registration_conflict' }))
     expect(broker.describeResourceRef(ui, issued.resourceRef)).toMatchObject({
       resourceId: 'stable-document',
       semanticRevision: '1'
+    })
+  })
+
+  it('publishes validated provider changes and refreshes stale handles without weakening optimistic revisions', async () => {
+    let currentRevision = '1'
+    let notify: ((change: { semanticRevision: string; layoutRevision?: string }) => void) | undefined
+    const unsubscribeProvider = vi.fn()
+    const cleanupErrors: unknown[] = []
+    const subscribeChanges = vi.fn((
+      listener: (change: { semanticRevision: string; layoutRevision?: string }) => void
+    ) => {
+      notify = listener
+      currentRevision = '2'
+      listener({ semanticRevision: currentRevision, layoutRevision: 'layout-2' })
+      return unsubscribeProvider
+    })
+    const dispose = vi.fn(async () => undefined)
+    const broker = new CapabilityBroker(
+      new CapabilityRegistry([mutationCapability()]),
+      { reportCleanupError: (error) => cleanupErrors.push(error) }
+    )
+    const registration = {
+      resourceId: 'provider-push-document',
+      resourceKind: 'document',
+      semanticRevision: '1',
+      subscribeChanges,
+      observe: async () => ({
+        state: { revision: currentRevision },
+        semanticRevision: currentRevision
+      }),
+      dispose
+    }
+    const issued = broker.issueResource(agent, registration)
+    const repeated = broker.issueResource(agent, {
+      ...registration,
+      semanticRevision: currentRevision,
+      layoutRevision: 'layout-2'
+    })
+
+    expect(subscribeChanges).toHaveBeenCalledOnce()
+    expect(repeated.resourceRef).toBe(issued.resourceRef)
+    expect(issued.resource.semanticRevision).toBe('2')
+    expect(broker.describeResourceRef(agent, issued.resourceRef)).toMatchObject({
+      semanticRevision: '2',
+      layoutRevision: 'layout-2'
+    })
+    expect(broker.listEvents(agent)).toHaveLength(1)
+    expect(broker.listEvents(agent)[0]).toMatchObject({
+      origin: 'provider',
+      beforeRevision: '1',
+      afterRevision: '2'
+    })
+    expect(broker.listEvents(agent)[0]).not.toHaveProperty('actionId')
+    expect(broker.listEvents(agent)[0]).not.toHaveProperty('invocationId')
+
+    notify?.({ semanticRevision: '2' })
+    ;(notify as ((change: unknown) => void) | undefined)?.({ semanticRevision: ' ' })
+    expect(broker.listEvents(agent)).toHaveLength(1)
+    expect(cleanupErrors).toHaveLength(1)
+
+    currentRevision = '3'
+    notify?.({ semanticRevision: currentRevision })
+    expect(broker.listEvents(agent)).toHaveLength(2)
+    await expect(broker.invoke(agent, {
+      actionId: 'document.annotation-upsert',
+      invocationId: 'stale-after-provider-change',
+      resource: issued.resource,
+      expectedRevision: '2',
+      input: { text: 'must not commit' }
+    })).rejects.toSatisfy((error) => expectBrokerCode(error, 'revision_conflict'))
+    await expect(broker.observe(agent, { resource: issued.resource })).resolves.toMatchObject({
+      semanticRevision: '3',
+      resource: { semanticRevision: '3' },
+      state: { revision: '3' }
+    })
+
+    await issued.retire({ deferWhileRetained: false })
+    expect(unsubscribeProvider).toHaveBeenCalledOnce()
+    expect(dispose).toHaveBeenCalledOnce()
+    notify?.({ semanticRevision: '4' })
+    expect(broker.listEvents(agent)).toHaveLength(2)
+  })
+
+  it('continues resource retirement when provider change unsubscribe throws', async () => {
+    const cleanupErrors: unknown[] = []
+    const dispose = vi.fn(async () => undefined)
+    const unsubscribeProvider = vi.fn(() => {
+      throw new Error('unsubscribe failed')
+    })
+    const broker = new CapabilityBroker(new CapabilityRegistry([]), {
+      reportCleanupError: (error) => cleanupErrors.push(error)
+    })
+    const issued = broker.issueResource(agent, {
+      resourceId: 'throwing-provider-unsubscribe',
+      resourceKind: 'document',
+      semanticRevision: '1',
+      subscribeChanges: () => unsubscribeProvider,
+      observe: async () => ({ state: {}, semanticRevision: '1' }),
+      dispose
+    })
+
+    await expect(issued.retire({ deferWhileRetained: false })).resolves.toBeUndefined()
+    expect(unsubscribeProvider).toHaveBeenCalledOnce()
+    expect(dispose).toHaveBeenCalledOnce()
+    expect(cleanupErrors).toEqual([expect.objectContaining({ message: 'unsubscribe failed' })])
+    expect(() => broker.describeResourceRef(agent, issued.resourceRef))
+      .toThrow(expect.objectContaining({ code: 'resource_ref_retired' }))
+  })
+
+  it('retries a failed provider change subscription on the next identical issue', async () => {
+    let revision = '1'
+    let notify: ((change: { semanticRevision: string }) => void) | undefined
+    const unsubscribeProvider = vi.fn()
+    const cleanupErrors: unknown[] = []
+    const subscribeChanges = vi.fn((listener: (change: { semanticRevision: string }) => void) => {
+      if (subscribeChanges.mock.calls.length === 1) {
+        listener({ semanticRevision: 'discarded-before-subscribe-returned' })
+        throw new Error('subscription unavailable')
+      }
+      notify = listener
+      return unsubscribeProvider
+    })
+    const broker = new CapabilityBroker(new CapabilityRegistry([]), {
+      reportCleanupError: (error) => cleanupErrors.push(error)
+    })
+    const registration = {
+      resourceId: 'retry-provider-subscription',
+      resourceKind: 'document',
+      semanticRevision: revision,
+      subscribeChanges,
+      observe: async () => ({ state: { revision }, semanticRevision: revision })
+    }
+
+    const first = broker.issueResource(agent, registration)
+    expect(subscribeChanges).toHaveBeenCalledOnce()
+    expect(broker.listEvents(agent)).toEqual([])
+    const second = broker.issueResource(agent, registration)
+    const third = broker.issueResource(agent, registration)
+    expect(second.resourceRef).toBe(first.resourceRef)
+    expect(third.resourceRef).toBe(first.resourceRef)
+    expect(subscribeChanges).toHaveBeenCalledTimes(2)
+    expect(cleanupErrors).toEqual([expect.objectContaining({ message: 'subscription unavailable' })])
+
+    revision = '2'
+    notify?.({ semanticRevision: revision })
+    expect(broker.listEvents(agent)).toHaveLength(1)
+    await first.retire({ deferWhileRetained: false })
+    expect(unsubscribeProvider).toHaveBeenCalledOnce()
+  })
+
+  it('does not deliver provider changes after the live Principal lease changes', () => {
+    let currentPrincipal: PrincipalSnapshot | null = principalA
+    let notify: ((change: { semanticRevision: string }) => void) | undefined
+    const broker = new CapabilityBroker(new CapabilityRegistry([]), {
+      resolveCurrentPrincipal: () => currentPrincipal
+    })
+    const issued = broker.issueResource(ui, {
+      resourceId: 'principal-provider-change',
+      resourceKind: 'document',
+      semanticRevision: '1',
+      subscribeChanges: (listener) => {
+        notify = listener
+        return () => undefined
+      },
+      observe: async () => ({ state: {}, semanticRevision: '1' })
+    })
+    const delivered: unknown[] = []
+    const unsubscribe = broker.subscribe(ui, (event) => delivered.push(event))
+
+    currentPrincipal = principalB
+    notify?.({ semanticRevision: '2' })
+    expect(delivered).toEqual([])
+    expect(broker.listEvents(ui, { resourceRef: issued.resourceRef, limit: 50 })).toEqual([])
+    unsubscribe()
+  })
+
+  it('keeps provider state events and the final capability attribution as distinct changes', async () => {
+    let revision = '1'
+    let notify: ((change: { semanticRevision: string }) => void) | undefined
+    const handler = vi.fn(async (input: { text: string }) => {
+      revision = '2'
+      notify?.({ semanticRevision: revision })
+      return {
+        output: { saved: input.text },
+        changed: true,
+        semanticRevision: revision
+      }
+    })
+    const broker = new CapabilityBroker(new CapabilityRegistry([mutationCapability(handler)]))
+    const issued = broker.issueResource(agent, {
+      resourceId: 'provider-change-during-capability',
+      resourceKind: 'document',
+      semanticRevision: revision,
+      subscribeChanges: (listener) => {
+        notify = listener
+        return () => undefined
+      },
+      observe: async () => ({ state: { revision }, semanticRevision: revision })
+    })
+
+    await expect(broker.invoke(agent, {
+      actionId: 'document.annotation-upsert',
+      invocationId: 'provider-change-during-capability',
+      resource: issued.resource,
+      expectedRevision: '1',
+      input: { text: 'commit once' }
+    })).resolves.toMatchObject({ changed: true, afterRevision: '2' })
+    expect(broker.listEvents(agent).map((event) => event.origin)).toEqual([
+      'provider',
+      'capability'
+    ])
+    expect(broker.listEvents(agent)[1]).toMatchObject({
+      actionId: 'document.annotation-upsert',
+      invocationId: 'provider-change-during-capability',
+      beforeRevision: '1',
+      afterRevision: '2'
     })
   })
 
@@ -1894,12 +2317,15 @@ describe('CapabilityBroker', () => {
     const creatorIssued = new Promise<void>((resolve) => { markCreatorIssued = resolve })
     const observe = vi.fn(async () => ({ state: { adopted: true }, semanticRevision: '1' }))
     const dispose = vi.fn(async () => undefined)
+    const unsubscribeProvider = vi.fn()
+    const subscribeChanges = vi.fn(() => unsubscribeProvider)
     const registration = {
       resourceId: 'concurrent-adoption-resource',
       resourceKind: 'transactional-resource',
       workspaceId: agent.workspaceId,
       semanticRevision: '1',
       observe,
+      subscribeChanges,
       dispose
     }
     let broker!: CapabilityBroker
@@ -1937,15 +2363,18 @@ describe('CapabilityBroker', () => {
     const creatorFailure = expect(creatorTask)
       .rejects.toSatisfy((error) => expectBrokerCode(error, 'handler_failed'))
     await creatorIssued
+    expect(subscribeChanges).not.toHaveBeenCalled()
     await expect(broker.invoke(agent, {
       actionId: capability.descriptor.id,
       invocationId: 'concurrent-adoption-success',
       input: { role: 'adopter' }
     })).resolves.toMatchObject({ output: { ok: true } })
+    expect(subscribeChanges).toHaveBeenCalledOnce()
     releaseCreator?.()
     await creatorFailure
 
     expect(dispose).not.toHaveBeenCalled()
+    expect(unsubscribeProvider).not.toHaveBeenCalled()
     await expect(broker.observe(agent, { resource: adoptedHandle! }))
       .resolves.toMatchObject({ state: { adopted: true } })
   })
@@ -1960,12 +2389,14 @@ describe('CapabilityBroker', () => {
     const creatorIssued = new Promise<void>((resolve) => { markCreatorIssued = resolve })
     const adopterIssued = new Promise<void>((resolve) => { markAdopterIssued = resolve })
     const dispose = vi.fn(async () => undefined)
+    const subscribeChanges = vi.fn(() => vi.fn())
     const registration = {
       resourceId: 'concurrent-rollback-resource',
       resourceKind: 'transactional-resource',
       workspaceId: agent.workspaceId,
       semanticRevision: '1',
       observe: async () => ({ state: {}, semanticRevision: '1' }),
+      subscribeChanges,
       dispose
     }
     const issuedHandles: CapabilityResourceHandle[] = []
@@ -2012,12 +2443,14 @@ describe('CapabilityBroker', () => {
     const adopterFailure = expect(adopterTask)
       .rejects.toSatisfy((error) => expectBrokerCode(error, 'handler_failed'))
     await adopterIssued
+    expect(subscribeChanges).not.toHaveBeenCalled()
 
     releaseCreator?.()
     await creatorFailure
     expect(dispose).not.toHaveBeenCalled()
     releaseAdopter?.()
     await adopterFailure
+    expect(subscribeChanges).not.toHaveBeenCalled()
     expect(dispose).toHaveBeenCalledOnce()
     for (const handle of issuedHandles) {
       await expect(broker.observe(agent, { resource: handle }))

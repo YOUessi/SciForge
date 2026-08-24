@@ -46,11 +46,31 @@ export const domainMainAgentExecutionResultSchema = z.object({
   text: z.string().max(5_000_000),
 }).strict()
 
+export const domainMainAgentRuntimeCapabilitySchema = z.object({
+  capabilityId: z.string().regex(/^[a-z][a-z0-9_.-]{0,127}$/u),
+  evidence: z.enum(['detected', 'configured']),
+  summary: z.string().trim().min(1).max(500)
+}).strict()
+
+export const domainMainAgentRuntimeCapabilitiesSchema = z.object({
+  runtimeId: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/u),
+  capabilities: z.array(domainMainAgentRuntimeCapabilitySchema).max(256).refine(
+    (capabilities) => new Set(capabilities.map(({ capabilityId }) => capabilityId)).size === capabilities.length,
+    'Runtime capability IDs must be unique.'
+  )
+}).strict()
+
 export type DomainMainAgentExecutionRequest = z.input<
   typeof domainMainAgentExecutionRequestSchema
 >
 export type DomainMainAgentExecutionResult = z.infer<
   typeof domainMainAgentExecutionResultSchema
+>
+export type DomainMainAgentRuntimeCapability = z.infer<
+  typeof domainMainAgentRuntimeCapabilitySchema
+>
+export type DomainMainAgentRuntimeCapabilities = z.infer<
+  typeof domainMainAgentRuntimeCapabilitiesSchema
 >
 
 /**
@@ -66,6 +86,12 @@ export type DomainMainAgentExecutionResult = z.infer<
  * Host's canonical directive ledger can reconcile it without a second turn.
  */
 export type DomainMainAgentExecutionHost = Readonly<{
+  /**
+   * Reads the active Runtime's process-neutral capability snapshot. The Host
+   * derives this from the canonical Runtime adapter; domain packages cannot
+   * supply, override, or manually toggle these values.
+   */
+  capabilities?: () => Promise<DomainMainAgentRuntimeCapabilities>
   run: (
     request: DomainMainAgentExecutionRequest
   ) => Promise<DomainMainAgentExecutionResult>

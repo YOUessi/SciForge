@@ -2,12 +2,14 @@ import { z } from 'zod'
 import {
   agentIdSchema,
   assuranceLevelSchema,
+  challengeIdSchema,
   confirmationIdSchema,
   executionIdSchema,
   humanEndpointIdSchema,
   idempotencyKeySchema,
   inboxMessageIdSchema,
   localItemIdSchema,
+  managedContainerIdSchema,
   nonEmptyTextSchema,
   projectIdSchema,
   projectEndpointBindingIdSchema,
@@ -21,6 +23,7 @@ import {
   providerOpaqueIdSchema,
   receiptIdSchema,
   resourceRefIdSchema,
+  remoteApprovalIdSchema,
   requestIdSchema,
   revisionSchema,
   runtimeIdSchema,
@@ -42,6 +45,7 @@ import {
   humanAnswerSchema,
   humanEndpointBindingSchema,
   humanNeededSchema,
+  managedProviderContainerSchema,
   localSessionProjectionBindingSchema,
   orderedProjectionItemSchema,
   participantProfileSchema,
@@ -63,18 +67,45 @@ import {
 } from './entities.js'
 import { collaborationErrorSchema } from './errors.js'
 import {
-  bindingCodeSchema,
   deviceIdSchema,
-  externalIdentitySchema,
   identityEntitySchema,
-  zulipBindingRequestIdSchema,
-  zulipRealmUrlSchema
 } from './identity.js'
 import {
   humanEndpointProviderContractSchema,
-  providerLocatorSchema
+  providerLocatorSchema,
+  providerManagedContainerPolicySchema
 } from './provider.js'
 import { taskCreateProposalInputSchema } from './task-proposal.js'
+import {
+  remoteApprovalDecisionSchema,
+  remoteCapabilityApprovalSchema
+} from './remote-approval.js'
+
+export const PAIRING_BIND_CODE_VERSION = 'SF1' as const
+export const pairingBindCodeSchema = z.string().regex(/^SF1\.[a-f0-9]{32}\.[A-Za-z0-9_-]{12}$/u)
+export type PairingBindCode = z.infer<typeof pairingBindCodeSchema>
+
+export function encodePairingBindCode(input: Readonly<{
+  challengeId: string
+  challengeCode: string
+}>): PairingBindCode {
+  challengeIdSchema.parse(input.challengeId)
+  const match = /^chl_([a-f0-9]{32})$/u.exec(input.challengeId)
+  if (!match || !/^[A-Za-z0-9_-]{12}$/u.test(input.challengeCode)) {
+    throw new TypeError('Pairing material cannot be represented by the SF1 bind-code format.')
+  }
+  return pairingBindCodeSchema.parse(`${PAIRING_BIND_CODE_VERSION}.${match[1]}.${input.challengeCode}`)
+}
+
+export function decodePairingBindCode(code: string): Readonly<{
+  challengeId: string
+  challengeResponse: string
+}> {
+  const parsed = pairingBindCodeSchema.parse(code)
+  const [, challengeHex, challengeResponse] = parsed.split('.')
+  const challengeId = challengeIdSchema.parse(`chl_${challengeHex}`)
+  return { challengeId, challengeResponse: challengeResponse! }
+}
 
 export const authenticationContextSchema = z.discriminatedUnion('actorType', [
   z.object({
@@ -144,6 +175,19 @@ export const projectEndpointUpdatedPayloadSchema = z.object({
 export type ProjectEndpointUpdatedPayload = z.infer<typeof projectEndpointUpdatedPayloadSchema>
 
 export const agentInboxPayloadSchema = z.discriminatedUnion('type', [
+  z.object({
+    ...agentInboxEnvelopeShape,
+    type: z.literal('capability.approval.decision'),
+    remoteApprovalId: remoteApprovalIdSchema,
+    desktopApprovalId: providerOpaqueIdSchema,
+    projectionId: projectionIdSchema,
+    runtimeId: runtimeIdSchema,
+    threadId: threadIdSchema,
+    turnId: runtimeTurnIdSchema,
+    capabilityRequestId: providerOpaqueIdSchema,
+    decisionId: providerOpaqueIdSchema,
+    decision: remoteApprovalDecisionSchema
+  }).strict(),
   personalMessageReceivedPayloadSchema,
   taskOfferedPayloadSchema,
   projectionUpdatedPayloadSchema,
@@ -388,18 +432,6 @@ const writeCommandShape = {
   idempotencyKey: idempotencyKeySchema
 } as const
 
-export const pairingBeginCommandSchema = z.object({
-  ...writeCommandShape,
-  type: z.literal('pairing.begin'),
-  realmUrl: zulipRealmUrlSchema
-}).strict()
-
-export const pairingRedeemCommandSchema = z.object({
-  ...writeCommandShape,
-  type: z.literal('pairing.redeem'),
-  bindingRequestId: zulipBindingRequestIdSchema
-}).strict()
-
 export const agentRegisterCommandSchema = z.object({
   ...writeCommandShape,
   type: z.literal('agent.register'),
@@ -412,8 +444,36 @@ export const agentRegisterCommandSchema = z.object({
 export type AgentRegisterCommand = z.infer<typeof agentRegisterCommandSchema>
 
 export const restRequestSchema = z.discriminatedUnion('type', [
-  pairingBeginCommandSchema,
-  pairingRedeemCommandSchema,
+  z.object({
+    ...writeCommandShape,
+    type: z.literal('capability.approval.create'),
+    projectionId: projectionIdSchema,
+    runtimeId: runtimeIdSchema,
+    threadId: threadIdSchema,
+    turnId: runtimeTurnIdSchema,
+    capabilityRequestId: providerOpaqueIdSchema,
+    desktopApprovalId: providerOpaqueIdSchema,
+    safeSummary: z.string().trim().min(1).max(500),
+    effect: z.enum(['workspace-write', 'external-write', 'destructive']),
+    remoteEligible: z.boolean(),
+    expiresAt: timestampSchema
+  }).strict(),
+  z.object({
+    ...writeCommandShape,
+    type: z.literal('capability.approval.result'),
+    remoteApprovalId: remoteApprovalIdSchema,
+    decisionId: providerOpaqueIdSchema,
+    outcome: z.enum(['applied', 'already_terminal', 'not_pending', 'not_eligible'])
+  }).strict(),
+  z.object({
+    ...writeCommandShape,
+    type: z.literal('capability.approval.withdraw'),
+    remoteApprovalId: remoteApprovalIdSchema,
+    desktopApprovalId: providerOpaqueIdSchema
+  }).strict(),
+  z.object({ ...writeCommandShape, type: z.literal('pairing.begin'), provider: providerIdSchema, realmId: providerOpaqueIdSchema, requestedDisplayName: z.string().trim().min(1).max(200) }).strict(),
+  z.object({ ...writeCommandShape, type: z.literal('pairing.verify'), providerEventId: providerOpaqueIdSchema, challengeCode: z.string().min(8).max(128), provider: providerIdSchema, realmId: providerOpaqueIdSchema, providerUserId: providerOpaqueIdSchema, displayName: z.string().trim().min(1).max(200), assurance: assuranceLevelSchema.exclude(['basic']) }).strict(),
+  z.object({ ...writeCommandShape, type: z.literal('pairing.redeem'), pollSecret: z.string().min(32).max(512) }).strict(),
   z.object({ ...writeCommandShape, type: z.literal('user.create'), displayName: z.string().trim().min(1).max(200) }).strict(),
   z.object({ ...protocolEnvelopeShape, type: z.literal('user.get'), userId: userIdSchema }).strict(),
   z.object({ ...writeCommandShape, type: z.literal('user.update'), userId: userIdSchema, expectedRevision: revisionSchema, displayName: z.string().trim().min(1).max(200).optional(), status: z.enum(['active', 'suspended', 'revoked']).optional() }).strict(),
@@ -433,12 +493,18 @@ export const restRequestSchema = z.discriminatedUnion('type', [
   z.object({ ...protocolEnvelopeShape, type: z.literal('participant.get'), userId: userIdSchema }).strict(),
   z.object({ ...protocolEnvelopeShape, type: z.literal('endpoint.catalog.get'), provider: providerIdSchema.optional() }).strict(),
   z.object({ ...protocolEnvelopeShape, type: z.literal('endpoint.locator.list'), humanEndpointId: humanEndpointIdSchema, query: z.string().trim().max(200).optional(), cursor: z.string().min(1).max(2_048).optional(), limit: z.number().int().min(1).max(500) }).strict(),
+  z.object({ ...writeCommandShape, type: z.literal('managed_container.ensure'), humanEndpointId: humanEndpointIdSchema, displayName: z.string().trim().min(1).max(200).optional(), policy: providerManagedContainerPolicySchema }).strict(),
+  z.object({ ...protocolEnvelopeShape, type: z.literal('managed_container.get'), managedContainerId: managedContainerIdSchema }).strict(),
+  z.object({ ...protocolEnvelopeShape, type: z.literal('managed_container.list') }).strict(),
+  z.object({ ...writeCommandShape, type: z.literal('managed_container.inspect'), managedContainerId: managedContainerIdSchema, expectedRevision: revisionSchema }).strict(),
+  z.object({ ...writeCommandShape, type: z.literal('managed_container.reconcile'), managedContainerId: managedContainerIdSchema, expectedRevision: revisionSchema }).strict(),
+  z.object({ ...writeCommandShape, type: z.literal('managed_container.archive'), managedContainerId: managedContainerIdSchema, expectedRevision: revisionSchema }).strict(),
   z.object({ ...writeCommandShape, type: z.literal('participant.update_primary'), userId: userIdSchema, expectedRevision: revisionSchema, primaryHumanEndpointId: humanEndpointIdSchema.nullable(), primaryAgentId: agentIdSchema.nullable() }).strict(),
   z.object({ ...writeCommandShape, type: z.literal('projection.create'), ownerUserId: userIdSchema, agentId: agentIdSchema, humanEndpointId: humanEndpointIdSchema, locator: providerLocatorSchema, displayName: z.string().trim().min(1).max(200), allowedSenderUserIds: z.array(userIdSchema).min(1).max(100) }).strict(),
   z.object({ ...protocolEnvelopeShape, type: z.literal('projection.get'), projectionId: projectionIdSchema }).strict(),
   z.object({ ...protocolEnvelopeShape, type: z.literal('projection.list'), ownerUserId: userIdSchema }).strict(),
   z.object({ ...writeCommandShape, type: z.literal('projection.update'), projectionId: projectionIdSchema, expectedRevision: revisionSchema, displayName: z.string().trim().min(1).max(200).optional(), status: z.enum(['active', 'paused', 'closed']).optional(), locator: providerLocatorSchema.optional(), locatorRevision: revisionSchema.optional(), allowedSenderUserIds: z.array(userIdSchema).min(1).max(100).optional() }).strict(),
-  z.object({ ...writeCommandShape, type: z.literal('projection.message.publish'), projectionId: projectionIdSchema, projectionRevision: revisionSchema, localItemId: localItemIdSchema, localTurnId: runtimeTurnIdSchema.optional(), kind: z.enum(['user_message', 'assistant_final', 'system_status']), text: nonEmptyTextSchema, occurredAt: timestampSchema }).strict(),
+  z.object({ ...writeCommandShape, type: z.literal('projection.message.publish'), projectionId: projectionIdSchema, projectionRevision: revisionSchema, localItemId: localItemIdSchema, localTurnId: runtimeTurnIdSchema.optional(), kind: z.enum(['user_message', 'assistant_progress', 'assistant_final', 'system_status']), text: nonEmptyTextSchema, occurredAt: timestampSchema }).strict(),
   z.object({ ...writeCommandShape, type: z.literal('project.create'), ownerUserId: userIdSchema, displayName: z.string().trim().min(1).max(200), goal: nonEmptyTextSchema, memberUserIds: z.array(userIdSchema).min(1).max(1_000), coordinatorAgentId: agentIdSchema, budget: z.object({ maxTasks: z.number().int().min(1).max(10_000), maxTasksPerRound: z.number().int().min(1).max(1_000), maxCoordinationRounds: z.number().int().min(1).max(10_000), maxTaskRetries: z.number().int().min(0).max(100) }).strict() }).strict(),
   z.object({ ...protocolEnvelopeShape, type: z.literal('project.get'), projectId: projectIdSchema }).strict(),
   z.object({ ...protocolEnvelopeShape, type: z.literal('project.coordination_view.get'), projectId: projectIdSchema }).strict(),
@@ -576,8 +642,10 @@ export type RestRequest = z.infer<typeof restRequestSchema>
 
 export const restEntitySchema = z.union([
   identityEntitySchema,
+  remoteCapabilityApprovalSchema,
   userPrincipalSchema,
   humanEndpointBindingSchema,
+  managedProviderContainerSchema,
   endpointChallengeSchema,
   agentNodeSchema,
   agentCapabilityProfileSchema,
@@ -597,34 +665,16 @@ export const restEntitySchema = z.union([
 ])
 export type RestEntity = z.infer<typeof restEntitySchema>
 
-export const pairingBegunResponseSchema = z.object({
-  protocolVersion: protocolVersionSchema,
-  type: z.literal('pairing.begun'),
-  requestId: requestIdSchema,
-  bindingRequestId: zulipBindingRequestIdSchema,
-  bindingCode: bindingCodeSchema,
-  expiresAt: timestampSchema
-}).strict()
-
-export const pairingPendingResponseSchema = z.object({
-  protocolVersion: protocolVersionSchema,
-  type: z.literal('pairing.pending'),
-  requestId: requestIdSchema,
-  bindingRequestId: zulipBindingRequestIdSchema,
-  retryAfterSeconds: z.number().int().min(1).max(300)
-}).strict()
-
-export const pairingBoundResponseSchema = z.object({
-  protocolVersion: protocolVersionSchema,
-  type: z.literal('pairing.bound'),
-  requestId: requestIdSchema,
-  identity: externalIdentitySchema
-}).strict()
-
 export const restResponseSchema = z.discriminatedUnion('type', [
-  pairingBegunResponseSchema,
-  pairingPendingResponseSchema,
-  pairingBoundResponseSchema,
+  z.object({
+    protocolVersion: protocolVersionSchema,
+    type: z.literal('capability.approval.created'),
+    requestId: requestIdSchema,
+    approval: remoteCapabilityApprovalSchema
+  }).strict(),
+  z.object({ protocolVersion: protocolVersionSchema, type: z.literal('pairing.begun'), requestId: requestIdSchema, challengeId: z.string().regex(/^chl_[A-Za-z0-9]{12,64}$/u), challengeCode: z.string().min(8).max(128), pollSecret: z.string().min(32).max(512), expiresAt: timestampSchema }).strict(),
+  z.object({ protocolVersion: protocolVersionSchema, type: z.literal('pairing.pending'), requestId: requestIdSchema, challengeId: z.string().regex(/^chl_[A-Za-z0-9]{12,64}$/u), retryAfterSeconds: z.number().int().min(1).max(300) }).strict(),
+  z.object({ protocolVersion: protocolVersionSchema, type: z.literal('pairing.verified'), requestId: requestIdSchema, userId: userIdSchema, humanEndpointId: humanEndpointIdSchema, userCredential: z.string().min(32).max(2_048) }).strict(),
   z.object({ protocolVersion: protocolVersionSchema, type: z.literal('participant.snapshot'), requestId: requestIdSchema, user: userPrincipalSchema, participant: participantProfileSchema, humanEndpoints: z.array(humanEndpointBindingSchema).max(100), agents: z.array(agentNodeSchema).max(100) }).strict(),
   z.object({ protocolVersion: protocolVersionSchema, type: z.literal('endpoint.catalog'), requestId: requestIdSchema, providers: z.array(humanEndpointProviderContractSchema).max(100) }).strict(),
   z.object({ protocolVersion: protocolVersionSchema, type: z.literal('endpoint.locator_page'), requestId: requestIdSchema, locators: z.array(providerLocatorSchema).max(500), nextCursor: z.string().min(1).max(2_048).optional() }).strict(),

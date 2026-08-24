@@ -10,6 +10,7 @@ import {
   domainPackageModuleIdSchema,
   domainPackagePermissionIdSchema,
   domainPackageStableVersionSchema,
+  type DomainPackageContributionPublicReleasePolicy,
   type DomainPackageJsonValue
 } from './contract.js'
 import type {
@@ -17,6 +18,7 @@ import type {
   DomainExecutionEventV1
 } from './reproducibility.js'
 import type { DomainMainPowerHost } from './power.js'
+import type { DomainMainRemoteCapabilityApprovalHost } from './remote-approval.js'
 import type { DomainMainPortableResourceReferencesHost } from './portable-resource-references.js'
 import type {
   PrincipalContextSnapshot,
@@ -47,6 +49,7 @@ export * from './agent-execution.js'
 export * from './external-navigation.js'
 export * from './file-transfer.js'
 export * from './power.js'
+export * from './remote-approval.js'
 export * from './portable-resource-references.js'
 export * from './package-storage.js'
 export * from './renderer-contributions.js'
@@ -195,6 +198,8 @@ export type DomainMainContribution = Readonly<{
   owner: DomainRuntimeContributionOwner
   /** Optional manifest declaration version, projected only from trusted metadata. */
   version?: string
+  /** Optional manifest policy; absence has the same public-release meaning as allowed. */
+  publicRelease?: DomainPackageContributionPublicReleasePolicy
   contract: DomainPackageJsonValue
   value: unknown
 }>
@@ -232,11 +237,16 @@ export type DomainAgentThreadTurn = Readonly<{
   artifacts: readonly unknown[]
 }>
 
-/** Append-only user/final-assistant projection of one canonical runtime item. */
+/**
+ * Append-only projection of user-visible runtime messages.
+ *
+ * Assistant progress contains only explicit assistant commentary. Reasoning,
+ * tool details, and other runtime artifacts never cross this boundary.
+ */
 export type DomainAgentTranscriptMessage = Readonly<{
   itemId: string
   turnId?: string
-  kind: 'user-message' | 'assistant-message'
+  kind: 'user-message' | 'assistant-progress' | 'assistant-final'
   text: string
   occurredAt?: string
 }>
@@ -383,8 +393,9 @@ export type DomainMainAgentThreadsHost = Readonly<{
     threadId: string
   }>) => Promise<DomainAgentThreadDetail>
   /**
-   * Streams accepted user messages and final assistant messages only. The Host
-   * suppresses deltas and repeated snapshots for the same canonical item.
+   * Streams accepted user messages, completed user-visible assistant progress,
+   * and the final assistant message. The Host suppresses deltas, reasoning,
+   * tool details, and repeated snapshots for the same canonical item.
    */
   subscribeMessages: (
     input: DomainAgentTranscriptSubscribeInput
@@ -461,6 +472,7 @@ export type DomainMainRuntimeLifecycleHost = Readonly<{
   agentThreads: DomainMainAgentThreadsHost
   turnEvents?: DomainMainTurnLifecycleEventsHost
   agentExecution?: DomainMainAgentExecutionHost
+  remoteCapabilityApprovals?: DomainMainRemoteCapabilityApprovalHost
   power?: DomainMainPowerHost
   capabilities: DomainMainSystemCapabilityInvoker
   modelAccess: DomainMainModelAccessHost
@@ -886,6 +898,8 @@ export type DomainMainHost = Readonly<{
   getUserDataDir: () => string
   /** Stable opaque Host installation identity; introduced in Host API 1.3. */
   getDeviceId?: () => string
+  /** Canonical application version reported by the Host runtime; introduced in Host API 1.4. */
+  getAppVersion?: () => string
   /** Application root used to resolve trusted bundled process entries. */
   getAppRoot?: () => string
   /** Executable used to launch trusted bundled Node process entries. */
@@ -934,14 +948,23 @@ export type DomainRendererCapabilityObservation<TState> = Readonly<{
   state: TState
 }>
 
-export type DomainRendererCapabilityChange = Readonly<{
+type DomainRendererCapabilityChangeBase = Readonly<{
   resourceRef: string
   resourceKind: string
-  actionId: string
   beforeRevision: string
   afterRevision: string
   changedAt: string
 }>
+
+export type DomainRendererCapabilityChange =
+  | Readonly<DomainRendererCapabilityChangeBase & {
+      origin: 'capability'
+      actionId: string
+    }>
+  | Readonly<DomainRendererCapabilityChangeBase & {
+      origin: 'provider'
+      actionId?: never
+    }>
 
 export type DomainRendererCapabilityChangeDisposer = () => void
 

@@ -3,9 +3,12 @@ import path from 'node:path'
 import type {
   DomainMainAfterTurnEvent,
   DomainMainBeforeTurnEvent,
+  DomainRemoteCapabilityApproval,
+  DomainRemoteCapabilityApprovalDecision,
   DomainMainTurnLifecycleEvent,
   DomainTurnArtifactEvent
 } from '@sciforge/domain-sdk/host'
+import { toWellFormedUnicode, truncateWellFormedUtf8 } from '@sciforge/domain-sdk/unicode'
 import {
   getActiveAgentRuntime,
   getAgentCapabilitySettings,
@@ -188,6 +191,7 @@ export type AgentRuntimePendingTurnStartRelease = AgentRuntimePendingTurnStartRe
 
 const THREAD_TURN_QUEUE_POLL_MS = 1_000
 const THREAD_TURN_QUEUE_TIMEOUT_MS = 10 * 60_000
+const REQUIRED_BEFORE_TURN_TIMEOUT_MS = 60_000
 const RUNTIME_HANDOFF_TRANSCRIPT_MAX_BYTES = 32_000
 const RUNTIME_HANDOFF_TRANSCRIPT_ITEM_MAX_BYTES = 4_000
 const RUNTIME_HANDOFF_TRANSCRIPT_TOOL_LIMIT = 8
@@ -195,6 +199,7 @@ const AUXILIARY_READ_CACHE_MS = 1_000
 const AUXILIARY_READ_CACHE_MAX_ENTRIES = 128
 const TURN_ARTIFACT_CAPTURE_RETRY_MIN_MS = 100
 const TURN_ARTIFACT_CAPTURE_RETRY_MAX_MS = 5_000
+const TURN_ARTIFACT_TERMINAL_REPLAY_GRACE_MS = 1_000
 // `sciforge` remains accepted as a legacy identifier so persisted metadata can
 // fail with a clear "adapter not registered" result. Production startup only
 // registers Codex and Claude; there is no bundled adapter behind this ID.
@@ -220,6 +225,10 @@ type CapabilityApprovalRecord = {
   actionId: string
   invocationId: string
   approvalId: string
+  capabilityRequestId: string
+  remoteEligible: boolean
+  safeSummary: string
+  expiresAt: string
   requestedEvent: Extract<AgentRuntimeEvent, { kind: 'approval_requested' }>
   event: Extract<AgentRuntimeEvent, { kind: 'approval_requested' | 'approval_resolved' }>
   resolve?: (decision: CapabilityAgentApprovalDecision) => void
@@ -244,6 +253,7 @@ const EMPTY_AGENT_PRINCIPAL_CONTEXT = definePrincipalContextSnapshot({
 export class AgentRuntimeHost {
   private readonly adapters: Map<AgentRuntimeId, AgentRuntimeAdapter>
   private readonly turnQueues = new Map<string, Promise<unknown>>()
+  private readonly activeDirectiveDeliveries = new Set<string>()
   private readonly threadStatusReadsInFlight = new Map<string, Promise<AgentRuntimeThreadStatus>>()
   private readonly auxiliaryReadsInFlight = new Map<string, Promise<unknown>>()
   private readonly auxiliaryReadCache = new Map<string, { expiresAt: number; value: unknown }>()
@@ -295,6 +305,9 @@ export class AgentRuntimeHost {
   private readonly capabilityApprovals = new Map<string, CapabilityApprovalRecord>()
   private readonly capabilityApprovalOrder: string[] = []
   private readonly capabilityApprovalSubscribers = new Map<string, Set<CapabilityApprovalSubscriber>>()
+  private readonly remoteCapabilityApprovalSubscribers = new Set<
+    (approval: DomainRemoteCapabilityApproval) => void | Promise<void>
+  >()
   private readonly governance = new RuntimeGovernanceSupervisor()
   private readonly executionIntegrity = new RuntimeExecutionIntegrityGuard()
   private readonly subagentToolBridge: AgentRuntimeSubagentToolBridge | null
@@ -649,13 +662,14 @@ export class AgentRuntimeHost {
   }
 
   async startTurn(input: AgentRuntimeTurnStartInput): Promise<AgentRuntimeTurnHandle> {
-    return this.withUserDirectiveDelivery(input, async (clientDirectiveId) => {
+    return this.withUserDirectiveDelivery(input, async (clientDirectiveId, beginDirectiveDelivery) => {
       const handle = await this.startTurnInternal({
         ...input,
         ...(clientDirectiveId ? { clientDirectiveId } : {})
       }, {
         includeSharedContext: true,
-        clientDirectiveIdWasHostGenerated: Boolean(clientDirectiveId && !input.clientDirectiveId?.trim())
+        clientDirectiveIdWasHostGenerated: Boolean(clientDirectiveId && !input.clientDirectiveId?.trim()),
+        beginDirectiveDelivery
       })
       return { value: handle, turnId: handle.turnId }
     }, (turnId) => ({ threadId: input.threadId, turnId }))
@@ -666,6 +680,7 @@ export class AgentRuntimeHost {
     options: {
       includeSharedContext: boolean
       clientDirectiveIdWasHostGenerated?: boolean
+      beginDirectiveDelivery?: () => Promise<void>
     }
   ): Promise<AgentRuntimeTurnHandle> {
     const { adapter, context: baseContext } = await this.resolveRequiredRuntime(
@@ -675,7 +690,7 @@ export class AgentRuntimeHost {
     const context = await this.withWorkspaceHostPlacement(baseContext, input.workspaceLocator)
     const placedInput = withWorkspaceLocatorPath(input)
     await this.autoCompactThreadIfNeeded(adapter, context, placedInput)
-    const safeInput = this.withWorkspaceRelativeFileReferences(context, placedInput)
+    const safeInput = this.withSafeRelativeFileReferences(placedInput)
     const contextualInput = options.includeSharedContext
       ? await this.withSharedGoalInstruction(
           adapter.id,
@@ -818,6 +833,11 @@ export class AgentRuntimeHost {
               if (pending) boundArtifactWatch = watch
             }
           }
+        },
+        async () => {
+          await options.beginDirectiveDelivery?.()
+          if (!artifactStart || !this.options.turnArtifacts) return
+          artifactStart = await this.options.turnArtifacts.markStartDispatching(artifactStart)
         }
       )
     } catch (error) {
@@ -902,6 +922,37 @@ export class AgentRuntimeHost {
     if (!publisher || this.disposed) return 0
     const watches = await publisher.pending()
     for (const watch of watches) this.startTurnArtifactCapture(watch)
+    const starts = await publisher.pendingStarts()
+    for (const start of starts) {
+      if (start.phase !== 'prepared') continue
+      const rejected = await publisher.rejectStart(start, Object.freeze({
+        kind: 'after-turn',
+        state: 'rejected',
+        settlementSource: 'runtime',
+        issuerEpoch: start.issuerEpoch,
+        boundaryLeaseId: start.boundaryLeaseId,
+        deliveryAttemptId: start.deliveryAttemptId,
+        deliveryAttemptOrdinal: start.deliveryAttemptOrdinal,
+        clientDirectiveId: start.clientDirectiveId,
+        runtimeId: start.runtimeId,
+        threadId: start.threadId,
+        ...(start.principalContext ? { principalContext: start.principalContext } : {}),
+        ...(start.principal ? { principal: start.principal } : {}),
+        ...(start.workspaceRoot ? { workspaceRoot: start.workspaceRoot } : {}),
+        occurredAt: new Date().toISOString()
+      }))
+      if (rejected) {
+        const runtimeId = optionalRuntimeId(start.runtimeId)
+        if (runtimeId) {
+          await this.options.services?.contextLedger?.rejectUnownedDirectiveDelivery({
+            runtimeId,
+            threadId: start.threadId,
+            id: start.clientDirectiveId,
+            error: 'The app restarted before provider dispatch began; the saved message can be retried safely.'
+          })
+        }
+      }
+    }
     return watches.length + (await publisher.pendingStarts()).length
   }
 
@@ -1137,35 +1188,56 @@ export class AgentRuntimeHost {
             context: withCapturedPrincipalContext(next.context, watch.principalContext)
           }
         }
-        for await (const rawEvent of resolved.adapter.subscribeEvents(resolved.context, {
-          runtimeId: resolved.adapter.id,
-          threadId: watch.threadId,
-          sinceSeq: 0,
-          signal
-        })) {
-          if (signal.aborted || this.disposed) return
-          const event = this.withTurnPrincipal(resolved.adapter.id, rawEvent)
-          if (event.threadId !== watch.threadId || event.turnId?.trim() !== watch.turnId) continue
-          await this.persistExecutorFilePatchReceipt(resolved.adapter.id, watch, event)
-          const state = event.kind === 'turn_lifecycle'
-            ? normalizeAgentRuntimeTurnState(event.state)
-            : undefined
-          if (!state || !isAgentRuntimeTerminalTurnState(state)) continue
-          await this.persistTerminalArtifactBoundaryOnce(
-            resolved.adapter.id,
-            event,
-            watch,
-            state,
-            durableTurnOccurredAt(event)
-          )
-          this.options.services?.contextState?.observeEvent(event)
-          await this.options.services?.contextLedger?.observeEvent(event).catch(() => undefined)
-          this.observeThreadTurnLifecycle(resolved.adapter.id, event)
-          await this.publishTerminalTurnLifecycle(resolved.adapter.id, resolved.context, event)
-          return
+        const recoveredState = await this.readAcceptedTurnState(
+          resolved.adapter,
+          resolved.context,
+          watch
+        )
+        const replayController = new AbortController()
+        const abortReplay = (): void => replayController.abort()
+        signal.addEventListener('abort', abortReplay, { once: true })
+        const replayTimeout = recoveredState && isAgentRuntimeTerminalTurnState(recoveredState)
+          ? setTimeout(abortReplay, TURN_ARTIFACT_TERMINAL_REPLAY_GRACE_MS)
+          : undefined
+        try {
+          for await (const rawEvent of resolved.adapter.subscribeEvents(resolved.context, {
+            runtimeId: resolved.adapter.id,
+            threadId: watch.threadId,
+            sinceSeq: 0,
+            signal: replayController.signal
+          })) {
+            if (signal.aborted || this.disposed) return
+            const event = this.withTurnPrincipal(resolved.adapter.id, rawEvent)
+            if (event.threadId !== watch.threadId || event.turnId?.trim() !== watch.turnId) continue
+            await this.persistExecutorFilePatchReceipt(resolved.adapter.id, watch, event)
+            const state = event.kind === 'turn_lifecycle'
+              ? normalizeAgentRuntimeTurnState(event.state)
+              : undefined
+            if (!state || !isAgentRuntimeTerminalTurnState(state)) continue
+            await this.persistTerminalArtifactBoundaryOnce(
+              resolved.adapter.id,
+              event,
+              watch,
+              state,
+              durableTurnOccurredAt(event)
+            )
+            this.options.services?.contextState?.observeEvent(event)
+            await this.options.services?.contextLedger?.observeEvent(event).catch(() => undefined)
+            this.observeThreadTurnLifecycle(resolved.adapter.id, event)
+            await this.publishTerminalTurnLifecycle(resolved.adapter.id, resolved.context, event)
+            return
+          }
+        } finally {
+          if (replayTimeout) clearTimeout(replayTimeout)
+          signal.removeEventListener('abort', abortReplay)
         }
-        const state = await this.readAcceptedTurnState(resolved.adapter, resolved.context, watch)
-        if (state && isAgentRuntimeTerminalTurnState(state) && state !== 'completed') {
+        if (signal.aborted || this.disposed) return
+        const state = recoveredState ?? await this.readAcceptedTurnState(
+          resolved.adapter,
+          resolved.context,
+          watch
+        )
+        if (state && isAgentRuntimeTerminalTurnState(state)) {
           await this.releaseAcceptedTurnBoundaryFromStatus(resolved.adapter.id, watch, state)
           return
         }
@@ -1243,8 +1315,34 @@ export class AgentRuntimeHost {
     if (status.id.trim() !== watch.threadId || status.runtimeId !== adapter.id) {
       throw new Error('Accepted turn artifact recovery resolved to a different thread.')
     }
-    if (status.latestTurnId?.trim() !== watch.turnId) return undefined
-    return normalizeAgentRuntimeTurnState(status.latestTurnStatus ?? status.status) ?? undefined
+    if (status.latestTurnId?.trim() === watch.turnId) {
+      return normalizeAgentRuntimeTurnState(status.latestTurnStatus ?? status.status) ?? undefined
+    }
+    let cursor: string | undefined
+    const seenCursors = new Set<string>()
+    for (let pageCount = 0; pageCount < 100; pageCount += 1) {
+      const page = await adapter.readThreadPage(context, {
+        runtimeId: adapter.id,
+        threadId: watch.threadId,
+        ...(cursor ? { cursor } : {}),
+        limit: 100,
+        ...(watch.workspaceLocator ? { workspaceLocator: watch.workspaceLocator } : {})
+      })
+      if (page.threadId.trim() !== watch.threadId || page.runtimeId !== adapter.id) {
+        throw new Error('Accepted turn artifact recovery page resolved to a different thread.')
+      }
+      const exactTurn = page.turns.find((turn) => turn.id.trim() === watch.turnId)
+      if (exactTurn) {
+        return normalizeAgentRuntimeTurnState(exactTurn.status) ?? undefined
+      }
+      cursor = page.nextCursor ?? undefined
+      if (!cursor) return undefined
+      if (seenCursors.has(cursor)) {
+        throw new Error('Accepted turn artifact recovery returned a repeated history cursor.')
+      }
+      seenCursors.add(cursor)
+    }
+    throw new Error('Accepted turn artifact recovery exceeded the history page limit.')
   }
 
   private async persistTerminalArtifactBoundaryOnce(
@@ -1412,7 +1510,7 @@ export class AgentRuntimeHost {
   }
 
   async steerTurn(input: AgentRuntimeTurnSteerInput): Promise<void> {
-    await this.withUserDirectiveDelivery(input, async (clientDirectiveId) => {
+    await this.withUserDirectiveDelivery(input, async (clientDirectiveId, beginDirectiveDelivery) => {
       const { adapter, context } = await this.resolveRequiredRuntime(
         input.runtimeId,
         input.threadId,
@@ -1443,7 +1541,8 @@ export class AgentRuntimeHost {
           input.threadId,
           input.turnId,
           canonicalInput,
-          steerInput
+          steerInput,
+          beginDirectiveDelivery
         )
       })
       return { value: undefined, turnId: input.turnId }
@@ -1461,7 +1560,10 @@ export class AgentRuntimeHost {
 
   private async withUserDirectiveDelivery<T>(
     input: AgentRuntimeTurnStartInput | AgentRuntimeTurnSteerInput,
-    deliver: (clientDirectiveId?: string) => Promise<{ value: T; turnId: string }>,
+    deliver: (
+      clientDirectiveId?: string,
+      beginDirectiveDelivery?: () => Promise<void>
+    ) => Promise<{ value: T; turnId: string }>,
     duplicate: (turnId: string) => T
   ): Promise<T> {
     const service = this.options.services?.contextLedger
@@ -1471,50 +1573,79 @@ export class AgentRuntimeHost {
       const directiveId = 'turnId' in input ? existingDirectiveId : clientDirectiveId
       return (await deliver(directiveId)).value
     }
-    await service.acceptDirective({
+    const accepted = await service.acceptDirective({
       runtimeId: input.runtimeId,
       threadId: input.threadId,
       id: clientDirectiveId,
       text: userDirectiveText(input)
     })
-    const dispatch = await service.beginDirectiveDelivery({
-      runtimeId: input.runtimeId,
-      threadId: input.threadId,
-      id: clientDirectiveId
-    })
-    if (!dispatch.deliver) {
-      const turnId = dispatch.directive.turnId?.trim()
+    if (accepted.delivery === 'delivered') {
+      const turnId = accepted.turnId?.trim()
       if (!turnId) throw new Error(`Delivered runtime directive ${clientDirectiveId} has no turn id.`)
       return duplicate(turnId)
     }
-    let delivered: { value: T; turnId: string }
-    try {
-      delivered = await deliver(clientDirectiveId)
-    } catch (deliveryError) {
-      try {
-        await service.finishDirectiveDelivery({
-          runtimeId: input.runtimeId,
-          threadId: input.threadId,
-          id: clientDirectiveId,
-          delivery: isDefiniteDirectiveRejection(deliveryError) ? 'rejected' : 'uncertain',
-          error: errorMessage(deliveryError)
-        })
-      } catch (persistenceError) {
-        throw new AggregateError(
-          [deliveryError, persistenceError],
-          'Runtime directive delivery failed and its acknowledgement state could not be persisted.'
-        )
-      }
-      throw deliveryError
+    const activeKey = directiveDeliveryKey(input.runtimeId, input.threadId, clientDirectiveId)
+    if (this.activeDirectiveDeliveries.has(activeKey)) {
+      throw new Error(`Runtime directive ${clientDirectiveId} is already being delivered.`)
     }
-    await service.finishDirectiveDelivery({
-      runtimeId: input.runtimeId,
-      threadId: input.threadId,
-      id: clientDirectiveId,
-      delivery: 'delivered',
-      turnId: delivered.turnId
-    })
-    return delivered.value
+    if (accepted.delivery === 'delivering' || accepted.delivery === 'uncertain') {
+      await service.beginDirectiveDelivery({
+        runtimeId: input.runtimeId,
+        threadId: input.threadId,
+        id: clientDirectiveId
+      })
+    }
+    this.activeDirectiveDeliveries.add(activeKey)
+    let deliveryBegan = false
+    const beginDirectiveDelivery = async (): Promise<void> => {
+      if (deliveryBegan) return
+      const dispatch = await service.beginDirectiveDelivery({
+        runtimeId: input.runtimeId,
+        threadId: input.threadId,
+        id: clientDirectiveId
+      })
+      if (!dispatch.deliver) {
+        throw new Error(`Runtime directive ${clientDirectiveId} changed before provider dispatch.`)
+      }
+      deliveryBegan = true
+    }
+    try {
+      let delivered: { value: T; turnId: string }
+      try {
+        delivered = await deliver(clientDirectiveId, beginDirectiveDelivery)
+      } catch (deliveryError) {
+        if (deliveryBegan) {
+          try {
+            await service.finishDirectiveDelivery({
+              runtimeId: input.runtimeId,
+              threadId: input.threadId,
+              id: clientDirectiveId,
+              delivery: isDefiniteDirectiveRejection(deliveryError) ? 'rejected' : 'uncertain',
+              error: errorMessage(deliveryError)
+            })
+          } catch (persistenceError) {
+            throw new AggregateError(
+              [deliveryError, persistenceError],
+              'Runtime directive delivery failed and its acknowledgement state could not be persisted.'
+            )
+          }
+        }
+        throw deliveryError
+      }
+      if (!deliveryBegan) {
+        throw new Error(`Runtime directive ${clientDirectiveId} completed before provider dispatch.`)
+      }
+      await service.finishDirectiveDelivery({
+        runtimeId: input.runtimeId,
+        threadId: input.threadId,
+        id: clientDirectiveId,
+        delivery: 'delivered',
+        turnId: delivered.turnId
+      })
+      return delivered.value
+    } finally {
+      this.activeDirectiveDeliveries.delete(activeKey)
+    }
   }
 
   async renameThread(input: AgentRuntimeThreadRenameInput): Promise<void> {
@@ -1755,6 +1886,8 @@ export class AgentRuntimeHost {
 
     const approvalId = `capability-approval-${randomUUID()}`
     const createdAt = new Date().toISOString()
+    const ttlMs = Math.max(1_000, Math.min(request.remoteApproval?.ttlMs ?? 5 * 60_000, 5 * 60_000))
+    const expiresAt = new Date(Date.parse(createdAt) + ttlMs).toISOString()
     const inputPreview = capabilityApprovalInputPreview(request)
     const event: Extract<AgentRuntimeEvent, { kind: 'approval_requested' }> = {
       kind: 'approval_requested',
@@ -1788,6 +1921,10 @@ export class AgentRuntimeHost {
         actionId: request.actionId,
         invocationId: request.invocationId,
         approvalId,
+        capabilityRequestId: request.invocationId,
+        remoteEligible: request.remoteApproval?.eligible === true,
+        safeSummary: (request.remoteApproval?.safeSummary ?? request.title).trim().slice(0, 500),
+        expiresAt,
         requestedEvent: event,
         event,
         resolve
@@ -1803,8 +1940,45 @@ export class AgentRuntimeHost {
       this.capabilityApprovalOrder.push(approvalId)
       this.subagentToolBridge?.suspendChildExecutionDeadline(runtimeId, threadId, approvalId)
       this.publishCapabilityApprovalEvent(record, event)
+      this.publishRemoteCapabilityApproval(record)
       this.pruneCapabilityApprovalHistory()
     })
+  }
+
+  subscribeRemoteCapabilityApprovals(
+    listener: (approval: DomainRemoteCapabilityApproval) => void | Promise<void>
+  ): () => void {
+    this.remoteCapabilityApprovalSubscribers.add(listener)
+    for (const approvalId of this.capabilityApprovalOrder) {
+      const record = this.capabilityApprovals.get(approvalId)
+      if (record?.resolve) void listener(this.remoteCapabilityApproval(record))
+    }
+    return () => { this.remoteCapabilityApprovalSubscribers.delete(listener) }
+  }
+
+  async decideRemoteCapabilityApproval(
+    input: DomainRemoteCapabilityApprovalDecision
+  ): Promise<'applied' | 'already_terminal' | 'not_pending' | 'not_eligible'> {
+    const record = this.capabilityApprovals.get(input.approvalId)
+    if (!record) return 'not_pending'
+    if (!record.resolve) return 'already_terminal'
+    if (
+      record.runtimeId !== input.runtimeId
+      || record.threadId !== input.threadId
+      || record.turnId !== input.turnId
+      || record.capabilityRequestId !== input.capabilityRequestId
+    ) return 'not_pending'
+    if (!record.remoteEligible && input.decision === 'allow_once') return 'not_eligible'
+    if (record.expiresAt <= new Date().toISOString()) {
+      this.settleCapabilityApproval(record, 'cancelled', 'Remote capability approval expired.')
+      return 'not_pending'
+    }
+    this.settleCapabilityApproval(
+      record,
+      input.decision === 'allow_once' ? 'allowed' : 'denied',
+      `Remote capability confirmation ${input.decision}.`
+    )
+    return 'applied'
   }
 
   cancelCapabilityApprovalTurn(identity: AgentRuntimeToolTurnIdentity, reason = 'turn_cancelled'): number {
@@ -1837,6 +2011,7 @@ export class AgentRuntimeHost {
       for (const subscriber of subscribers) subscriber.close()
     }
     this.capabilityApprovalSubscribers.clear()
+    this.remoteCapabilityApprovalSubscribers.clear()
     this.capabilityApprovals.clear()
     this.capabilityApprovalOrder.splice(0)
   }
@@ -2388,7 +2563,7 @@ export class AgentRuntimeHost {
       text: userText,
       displayText,
       ...(clientDirectiveId ? { clientDirectiveId } : {})
-    }, async (directiveId) => {
+    }, async (directiveId, beginDirectiveDelivery) => {
       const handle = await this.startTurnInternal({
         runtimeId: targetRuntimeId,
         threadId: targetThread.id,
@@ -2404,7 +2579,7 @@ export class AgentRuntimeHost {
         ...(governanceProfile(payload.governanceProfile) ? { governanceProfile: governanceProfile(payload.governanceProfile) } : {}),
         ...(attachmentIds ? { attachmentIds } : {}),
         ...(fileReferences ? { fileReferences } : {})
-      }, { includeSharedContext: false })
+      }, { includeSharedContext: false, beginDirectiveDelivery })
       return { value: handle, turnId: handle.turnId }
     }, (turnId) => ({ threadId: targetThread.id, turnId }))
     if (targetThreadId && title) {
@@ -2849,19 +3024,21 @@ export class AgentRuntimeHost {
     }
   }
 
-  private withWorkspaceRelativeFileReferences(
-    context: AgentRuntimeAdapterContext,
+  private withSafeRelativeFileReferences(
     input: AgentRuntimeTurnStartInput
   ): AgentRuntimeTurnStartInput {
     const references = input.fileReferences
     if (!references?.length) return input
-    const workspaceRoot = input.workspace?.trim() || context.settings.workspaceRoot?.trim() || ''
-    const safeReferences = references
-      .map((reference) => normalizeRuntimeFileReference(reference, workspaceRoot))
-      .filter((reference): reference is AgentRuntimeFileReference => reference != null)
+    const normalizedReferences = references.map((reference) => normalizeRuntimeFileReference(reference))
+    if (normalizedReferences.some((reference) => reference == null)) {
+      throw new Error(
+        'Invalid workspace file reference: every path must be workspace-relative and remain inside the workspace.'
+      )
+    }
+    const safeReferences = normalizedReferences as AgentRuntimeFileReference[]
     return {
       ...input,
-      ...(safeReferences.length ? { fileReferences: safeReferences } : { fileReferences: undefined })
+      fileReferences: safeReferences
     }
   }
 
@@ -3097,7 +3274,8 @@ export class AgentRuntimeHost {
     clientDirectiveIdWasHostGenerated: boolean,
     beforeDispatch?: (
       canonicalInput: AgentRuntimeTurnStartInput
-    ) => Promise<AgentRuntimeAdapterContext>
+    ) => Promise<AgentRuntimeAdapterContext>,
+    beforeProviderDispatch?: () => Promise<void>
   ): Promise<AgentRuntimeTurnHandle> {
     return this.enqueueThreadOperation(adapter.id, input.threadId, async () => {
         const callerId = capabilityAgentCallerId({
@@ -3110,7 +3288,12 @@ export class AgentRuntimeHost {
           const steeringInput = clientDirectiveIdWasHostGenerated
             ? omitClientDirectiveId(steeringInputWithDirective)
             : steeringInputWithDirective
-          const steered = await this.steerActiveTurnIfSupported(adapter, context, steeringInput)
+          const steered = await this.steerActiveTurnIfSupported(
+            adapter,
+            context,
+            steeringInput,
+            beforeProviderDispatch
+          )
           if (steered) {
             if (input.visibleContextBindingId) {
               await this.options.services?.visibleContext?.discardSurfaceBinding?.(
@@ -3123,7 +3306,12 @@ export class AgentRuntimeHost {
           await this.waitForThreadTerminal(adapter, context, input)
           const canonicalInput = await this.withCanonicalVisibleState(adapter.id, input)
           const dispatchContext = beforeDispatch ? await beforeDispatch(canonicalInput) : context
-          const handle = await this.startAdapterTurn(adapter, dispatchContext, canonicalInput)
+          const handle = await this.startAdapterTurn(
+            adapter,
+            dispatchContext,
+            canonicalInput,
+            beforeProviderDispatch
+          )
           this.options.services?.visibleContext?.assignSurfaceTurn?.(
             callerId,
             handle.turnId,
@@ -3168,7 +3356,8 @@ export class AgentRuntimeHost {
   private async startAdapterTurn(
     adapter: AgentRuntimeAdapter,
     context: AgentRuntimeAdapterContext,
-    input: AgentRuntimeTurnStartInput
+    input: AgentRuntimeTurnStartInput,
+    beforeProviderDispatch?: () => Promise<void>
   ): Promise<AgentRuntimeTurnHandle> {
     const {
       visibleContextSurfaceId: _surfaceId,
@@ -3205,6 +3394,7 @@ export class AgentRuntimeHost {
       )
     }
     this.assertCapturedPrincipalContextCurrent(capturedPrincipalContext)
+    await beforeProviderDispatch?.()
     let handle: AgentRuntimeTurnHandle
     if (adapter.prepareTurnCapture && dispatchContext.onTurnAccepted) {
       const prepared = await adapter.prepareTurnCapture(dispatchContext, adapterInput)
@@ -3434,6 +3624,32 @@ export class AgentRuntimeHost {
     void this.options.services?.trace?.observeEvent(record.runtimeId, event).catch(() => undefined)
   }
 
+  private remoteCapabilityApproval(record: CapabilityApprovalRecord): DomainRemoteCapabilityApproval {
+    return Object.freeze({
+      approvalId: record.approvalId,
+      runtimeId: record.runtimeId,
+      threadId: record.threadId,
+      turnId: record.turnId,
+      capabilityRequestId: record.capabilityRequestId,
+      actionId: record.actionId,
+      invocationId: record.invocationId,
+      safeSummary: record.safeSummary,
+      effect: record.requestedEvent.meta?.effect as DomainRemoteCapabilityApproval['effect'],
+      remoteEligible: record.remoteEligible,
+      createdAt: record.requestedEvent.createdAt ?? new Date().toISOString(),
+      expiresAt: record.expiresAt,
+      state: record.resolve ? 'pending' : record.event.kind === 'approval_resolved'
+        ? record.event.decision === 'allowed' ? 'approved'
+          : record.event.decision === 'denied' ? 'denied' : 'cancelled'
+        : 'cancelled'
+    })
+  }
+
+  private publishRemoteCapabilityApproval(record: CapabilityApprovalRecord): void {
+    const approval = this.remoteCapabilityApproval(record)
+    for (const listener of this.remoteCapabilityApprovalSubscribers) void listener(approval)
+  }
+
   private settleCapabilityApproval(
     record: CapabilityApprovalRecord,
     decision: CapabilityAgentApprovalDecision,
@@ -3461,6 +3677,7 @@ export class AgentRuntimeHost {
       message,
       createdAt: new Date().toISOString()
     })
+    this.publishRemoteCapabilityApproval(record)
     resolve(decision)
     this.pruneCapabilityApprovalHistory()
   }
@@ -3655,7 +3872,8 @@ export class AgentRuntimeHost {
   private async steerActiveTurnIfSupported(
     adapter: AgentRuntimeAdapter,
     context: AgentRuntimeAdapterContext,
-    input: AgentRuntimeTurnStartInput
+    input: AgentRuntimeTurnStartInput,
+    beforeProviderDispatch?: () => Promise<void>
   ): Promise<AgentRuntimeTurnHandle | null> {
     const threadId = input.threadId.trim()
     if (!threadId) return null
@@ -3684,7 +3902,8 @@ export class AgentRuntimeHost {
         text: input.text,
         ...(input.clientDirectiveId ? { clientDirectiveId: input.clientDirectiveId } : {}),
         ...(input.executionIntent ? { executionIntent: input.executionIntent } : {})
-      }
+      },
+      beforeProviderDispatch
     )
     await this.publishSyntheticEvent(adapter, context, {
       kind: 'runtime_status',
@@ -3724,7 +3943,8 @@ export class AgentRuntimeHost {
     threadId: string,
     turnId: string,
     integrityInput: AgentRuntimeTurnStartInput,
-    steerInput: AgentRuntimeTurnSteerInput
+    steerInput: AgentRuntimeTurnSteerInput,
+    beforeProviderDispatch?: () => Promise<void>
   ): Promise<void> {
     this.assertKnownTurnPrincipalContextCurrent(runtimeId, threadId, turnId)
     const rollback = this.executionIntegrity.rememberSteerInput(
@@ -3736,6 +3956,7 @@ export class AgentRuntimeHost {
     try {
       await this.updateTurnGovernanceSnapshot(adapter, context, threadId, turnId)
       this.assertKnownTurnPrincipalContextCurrent(runtimeId, threadId, turnId)
+      await beforeProviderDispatch?.()
       await adapter.steerTurn(context, steerInput)
     } catch (error) {
       rollback()
@@ -4146,8 +4367,7 @@ export class AgentRuntimeHost {
     if (
       !clientDirectiveId ||
       !watch.deliveryAttemptId ||
-      !watch.boundaryLeaseId ||
-      state === 'completed'
+      !watch.boundaryLeaseId
     ) return
     const key = turnGovernanceKey(runtimeId, watch.threadId, watch.turnId)
     const existing = this.terminalLifecyclePublications.get(key)
@@ -4155,6 +4375,9 @@ export class AgentRuntimeHost {
     const publication = this.options.turnArtifacts!.publishLifecycleSettlement(Object.freeze({
       kind: 'after-turn',
       settlementSource: 'runtime',
+      // A completed status without its durable terminal event cannot safely
+      // materialize artifacts. Close it as cancelled so the exact accepted
+      // boundary is released without inventing a completion timestamp.
       state: state === 'failed' ? 'failed' : 'cancelled',
       issuerEpoch: watch.issuerEpoch,
       deliveryAttemptOrdinal: watch.deliveryAttemptOrdinal,
@@ -4193,7 +4416,10 @@ export class AgentRuntimeHost {
   private async publishTurnLifecycle(event: DomainMainTurnLifecycleEvent): Promise<void> {
     if (event.kind === 'before-turn' && this.requiredBeforeTurnSubscribers.size > 0) {
       const results = await Promise.allSettled(
-        [...this.requiredBeforeTurnSubscribers].map((listener) => Promise.resolve(listener(event)))
+        [...this.requiredBeforeTurnSubscribers].map((listener) => requiredBeforeTurnBarrier(
+          listener,
+          event
+        ))
       )
       const failures = results.flatMap((result) => (
         result.status === 'rejected' ? [result.reason] : []
@@ -4735,6 +4961,24 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms))
 }
 
+function requiredBeforeTurnBarrier(
+  listener: (event: DomainMainBeforeTurnEvent) => void | Promise<void>,
+  event: DomainMainBeforeTurnEvent
+): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const timeout = setTimeout(() => {
+      reject(new Error(
+        `Required before-turn subscriber timed out after ${REQUIRED_BEFORE_TURN_TIMEOUT_MS}ms.`
+      ))
+    }, REQUIRED_BEFORE_TURN_TIMEOUT_MS)
+    timeout.unref?.()
+    Promise.resolve()
+      .then(() => listener(event))
+      .then(resolve, reject)
+      .finally(() => clearTimeout(timeout))
+  })
+}
+
 function abortableSleep(ms: number, signal: AbortSignal): Promise<void> {
   if (signal.aborted) return Promise.resolve()
   return new Promise((resolve) => {
@@ -4817,16 +5061,7 @@ function renderModelCompactionInput(items: AgentRuntimeItem[], maxBytes: number)
 }
 
 function truncateUtf8Text(text: string, maxBytes: number): string {
-  if (maxBytes <= 0 || Buffer.byteLength(text, 'utf8') <= maxBytes) return text
-  let bytes = 0
-  const output: string[] = []
-  for (const char of text) {
-    const size = Buffer.byteLength(char, 'utf8')
-    if (bytes + size > maxBytes) break
-    output.push(char)
-    bytes += size
-  }
-  return output.join('')
+  return truncateWellFormedUtf8(text, maxBytes)
 }
 
 function extractResponsesOutputText(payload: Record<string, unknown>): string {
@@ -5002,11 +5237,7 @@ function arrayOfRuntimeFileReferences(value: unknown): AgentRuntimeFileReference
         relativePath,
         name,
         ...(runtimeFileReferenceKind(item.kind) ? { kind: runtimeFileReferenceKind(item.kind) } : {}),
-        ...(optionalString(item.mimeType) ? { mimeType: optionalString(item.mimeType) } : {}),
-        ...(runtimeFileReferenceDelivery(item.delivery)
-          ? { delivery: runtimeFileReferenceDelivery(item.delivery) }
-          : {}),
-        ...(item.modelRouterObject === true ? { modelRouterObject: true } : {})
+        ...(optionalString(item.mimeType) ? { mimeType: optionalString(item.mimeType) } : {})
       } satisfies AgentRuntimeFileReference
     })
   return references.length ? references : undefined
@@ -5132,10 +5363,6 @@ function runtimeFileReferenceKind(value: unknown): AgentRuntimeFileReference['ki
     : undefined
 }
 
-function runtimeFileReferenceDelivery(value: unknown): AgentRuntimeFileReference['delivery'] | undefined {
-  return value === 'inline_context' || value === 'model_router_object' ? value : undefined
-}
-
 function userDirectiveText(input: AgentRuntimeTurnStartInput | AgentRuntimeTurnSteerInput): string {
   return ('displayText' in input ? input.displayText?.trim() : undefined) || input.text.trim()
 }
@@ -5177,29 +5404,25 @@ const DEFINITE_DIRECTIVE_REJECTION_CODES = new Set([
 ])
 
 function normalizeRuntimeFileReference(
-  reference: AgentRuntimeFileReference,
-  workspaceRoot: string
+  reference: AgentRuntimeFileReference
 ): AgentRuntimeFileReference | null {
-  const relativePath = resolveSafeRuntimeReferencePath(reference, workspaceRoot)
+  const relativePath = resolveSafeRuntimeReferencePath(reference)
   if (!relativePath) return null
   const name = reference.name.trim() || path.posix.basename(relativePath)
-  const delivery = reference.delivery ?? (reference.modelRouterObject ? 'model_router_object' : 'inline_context')
   return {
-    ...reference,
     path: relativePath,
     relativePath,
     name,
-    delivery
+    ...(reference.kind ? { kind: reference.kind } : {}),
+    ...(reference.mimeType ? { mimeType: reference.mimeType } : {})
   }
 }
 
 function resolveSafeRuntimeReferencePath(
-  reference: AgentRuntimeFileReference,
-  workspaceRoot: string
+  reference: AgentRuntimeFileReference
 ): string | null {
   const candidates = [
     reference.relativePath,
-    workspaceRelativePath(reference.path, workspaceRoot),
     reference.path
   ]
   for (const candidate of candidates) {
@@ -5209,23 +5432,12 @@ function resolveSafeRuntimeReferencePath(
   return null
 }
 
-function workspaceRelativePath(candidatePath: string, workspaceRoot: string): string {
-  const candidate = normalizePathLike(candidatePath)
-  const root = trimTrailingSlash(normalizePathLike(workspaceRoot))
-  if (!candidate || !root) return ''
-  const fold = isWindowsAbsolutePath(candidate) || isWindowsAbsolutePath(root)
-  const comparableCandidate = fold ? candidate.toLowerCase() : candidate
-  const comparableRoot = fold ? root.toLowerCase() : root
-  if (comparableCandidate === comparableRoot) return ''
-  if (!comparableCandidate.startsWith(`${comparableRoot}/`)) return ''
-  return candidate.slice(root.length + 1)
-}
-
 function normalizeSafeRelativePath(value: string): string | null {
   const normalized = normalizePathLike(value).replace(/^\.\//u, '')
   if (!normalized || normalized === '.' || normalized === '..') return null
   if (normalized.includes('\0')) return null
   if (isAbsoluteLikePath(normalized)) return null
+  if (/^[A-Za-z][A-Za-z0-9+.-]*:/u.test(normalized)) return null
   if (normalized.startsWith('../')) return null
   return normalized
 }
@@ -5233,10 +5445,6 @@ function normalizeSafeRelativePath(value: string): string | null {
 function normalizePathLike(value: string): string {
   const normalized = value.trim().replaceAll('\\', '/').replace(/\/+/gu, '/')
   return path.posix.normalize(normalized)
-}
-
-function trimTrailingSlash(value: string): string {
-  return value.replace(/\/+$/gu, '')
 }
 
 function isAbsoluteLikePath(value: string): boolean {
@@ -5419,6 +5627,7 @@ function renderCanonicalVisibleState(snapshot: VisibleContextSnapshot | null): s
     'Use this bound catalog as the authority for which session components and resources are current. Foreground changes after turn start must not replace this binding.',
     'Before interpreting resource content or acting on a component resource, call `sciforge_observe` with its exact bound resourceRef. Use `sciforge_discover` for the broker `surface.current` route, an operation schema associated with a bound resource, the canonical open operation for a workspace resource explicitly identified by the user, or the global native discovery case below; use `sciforge_invoke` for provider operations.',
     'When the user explicitly requests an external Provider operation, `sciforge_discover` may search matching global native operations even when no current component resourceRef exists. This includes authorization operations that establish the initial Broker resource.',
+    'When an exact capability ID is already supplied, pass it unchanged as `capabilityId` with `includeSchema=true` and `limit=1`. Do not replace that exact lookup with text, scope, effect, resource-kind, or provider-family filters. Use text discovery only when no exact capability ID is available; never guess a capability ID.',
     'When a discovered authorization operation requires a Human-visible selector that the user did not supply, first use a matching global read-only native operation, when available, to enumerate Broker-safe candidate labels. Follow bounded pagination before treating one candidate as unique, use candidate labels only as selection data for a separately confirmed authorization, and ask the user when no exact unambiguous choice is available. Do not substitute a Provider Instance display label for a Provider resource label.',
     'A missing component resourceRef blocks only observation or operations that depend on that current UI resource; it does not block discovery of global native operations that are independent of the current UI resource. If a current component should have published a required resourceRef but it is absent, or if `sciforge_observe` fails, stop only that state-dependent branch and report that the canonical state is unavailable. A user-explicit workspace resource may instead be opened through the discovered canonical capability. Do not substitute mtimes, recent files, workspace scans, screenshots, legacy GUI APIs, DOM/private stores, or sidecar data.',
     'Use only operationRef, resourceRef, targetRef, and domain input admitted by a discovered operation schema and the capability broker. Required domain values must come from the user request, trusted bound state, or prior Broker output; if a required value is unavailable, ask for it rather than guessing. Do not infer raw Provider resource identities, including folder IDs or GUIDs, or infer component ids, coordinates, file locations, handles, revisions, or invocation ids; an open operation may receive a workspace resource path only when that path was explicitly supplied by the user or trusted bound state.'
@@ -5796,6 +6005,14 @@ async function* mergeRuntimeEventStreams(
 
 function turnGovernanceKey(runtimeId: AgentRuntimeId, threadId: string, turnId: string): string {
   return `${runtimeId}:${threadId}:${turnId}`
+}
+
+function directiveDeliveryKey(
+  runtimeId: AgentRuntimeId,
+  threadId: string,
+  clientDirectiveId: string
+): string {
+  return `${runtimeId}\u0000${threadId}\u0000${clientDirectiveId}`
 }
 
 function mergeCapabilityApprovalItems(

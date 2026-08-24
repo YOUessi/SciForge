@@ -1,15 +1,22 @@
 import type {
   DomainMainAgentExecutionHost,
-  DomainMainAgentExecutionRequest
+  DomainMainAgentExecutionRequest,
+  DomainMainAgentRuntimeCapability
 } from '@sciforge/domain-sdk/agent-execution'
+import { domainMainAgentRuntimeCapabilitiesSchema } from '@sciforge/domain-sdk/agent-execution'
 import type { DomainPackageJsonValue } from '@sciforge/domain-sdk/contract'
 
-import type { AgentRuntimeId } from '../shared/agent-runtime-contract'
+import type {
+  AgentRuntimeCapabilities,
+  AgentRuntimeId,
+  CapabilityState
+} from '../shared/agent-runtime-contract'
 import type { AgentRuntimeHost } from './runtime/agent-runtime/host'
 
 type ExecutionRuntimeHost = Pick<
   AgentRuntimeHost,
   | 'interruptTurn'
+  | 'capabilities'
   | 'readThreadPage'
   | 'readThreadSnapshot'
   | 'readThreadStatus'
@@ -25,6 +32,12 @@ export function createDomainAgentExecutionHost(input: Readonly<{
 }>): DomainMainAgentExecutionHost {
   const pollIntervalMs = Math.max(10, input.pollIntervalMs ?? 1_000)
   return Object.freeze({
+    capabilities: async () => {
+      const runtimeId = requireSupportedRuntimeId(await input.defaultRuntimeId())
+      return domainMainAgentRuntimeCapabilitiesSchema.parse(
+        toDomainRuntimeCapabilities(await input.runtime.capabilities(runtimeId))
+      )
+    },
     run: async (request) => {
       if (request.signal?.aborted) {
         throw request.signal.reason ?? new Error('Agent execution aborted.')
@@ -163,6 +176,51 @@ export function createDomainAgentExecutionHost(input: Readonly<{
       }
     }
   })
+}
+
+function toDomainRuntimeCapabilities(
+  runtime: AgentRuntimeCapabilities
+): Readonly<{ runtimeId: string; capabilities: readonly DomainMainAgentRuntimeCapability[] }> {
+  const capabilities = new Map<string, DomainMainAgentRuntimeCapability>()
+  const add = (
+    capabilityId: string,
+    state: CapabilityState | boolean,
+    summary: string,
+    evidence: 'detected' | 'configured' = 'detected'
+  ): void => {
+    const available = typeof state === 'boolean' ? state : state.available
+    if (!available) return
+    capabilities.set(capabilityId, { capabilityId, evidence, summary })
+  }
+
+  add('runtime.agent.execute', true, `Canonical ${runtime.runtimeId} Agent Runtime is available.`)
+  add('runtime.model.tool-calling', runtime.model.supportsToolCalling, 'Model tool calling is available.')
+  add('runtime.command.execute', runtime.tools.commandExecution, 'Runtime command execution is available.')
+  add('runtime.file.change', runtime.tools.fileChange, 'Runtime workspace file changes are available.')
+  add('runtime.mcp', runtime.tools.mcp, 'Runtime MCP tools are configured.', 'configured')
+  add('runtime.web.fetch', runtime.tools.web.fetch ?? runtime.tools.web, 'Runtime web fetch is available.')
+  add('runtime.web.search', runtime.tools.web.search ?? runtime.tools.web, 'Runtime web search is available.')
+  add('runtime.research', runtime.tools.research, 'Runtime research tools are configured.', 'configured')
+  add('runtime.computer-use', runtime.tools.computerUse, 'Runtime computer use is available.')
+  add('runtime.code-navigation', runtime.tools.codeNavigation ?? false, 'Host code navigation is available.')
+  add('runtime.skills', runtime.tools.skills, 'Runtime skill discovery is available.')
+  add('runtime.subagents', runtime.tools.subagents, 'Runtime subagents are configured.', 'configured')
+  add('runtime.diagnostics', runtime.tools.diagnostics, 'Runtime diagnostics are available.')
+  add('runtime.attachments', runtime.storage.attachments, 'Runtime attachments are available.')
+  add('runtime.memory', runtime.storage.memory, 'Runtime memory is available.')
+  add('runtime.checkpoints', runtime.storage.checkpoints ?? false, 'Runtime checkpoints are available.')
+  add(
+    'runtime.workspace-references',
+    runtime.storage.workspaceReferences ?? false,
+    'Host workspace references are available.'
+  )
+
+  return {
+    runtimeId: runtime.runtimeId,
+    capabilities: [...capabilities.values()].sort((left, right) => (
+      left.capabilityId.localeCompare(right.capabilityId)
+    ))
+  }
 }
 
 function requireSupportedRuntimeId(value: string): AgentRuntimeId {

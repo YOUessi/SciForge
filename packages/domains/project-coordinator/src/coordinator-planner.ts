@@ -10,6 +10,7 @@ import {
   type ProjectCoordinationView
 } from '@sciforge/collaboration-contracts'
 import type { DomainMainAgentExecutionHost } from '@sciforge/domain-sdk/agent-execution'
+import { SCIFORGE_PROJECT_RUNTIME_CAPABILITY_ID } from '@sciforge/domain-collaboration/bc-node-port'
 import type { CoordinatorPlannerPort, ProjectPlan } from './coordinator.js'
 
 const taskDraftSchema = z.object({
@@ -82,6 +83,13 @@ export class AgentCoordinatorPlanner implements CoordinatorPlannerPort {
       objective: proposal.objective,
       tasks: proposal.tasks.map((task, taskIndex) => ({
         ...task,
+        requiredCapabilities: {
+          ...task.requiredCapabilities,
+          capabilityIds: [...new Set([
+            SCIFORGE_PROJECT_RUNTIME_CAPABILITY_ID,
+            ...task.requiredCapabilities.capabilityIds
+          ])].sort()
+        },
         completionCriteria: task.completionCriteria.map((text, criterionIndex) => ({
           criterionId: criterionId(this.trigger.inboxMessageId, taskIndex, criterionIndex),
           text
@@ -123,6 +131,7 @@ function planningPrompt(
     `The JSON object MUST validate against this JSON Schema: ${modelProposalJsonSchema}`,
     'Do not claim execution. Do not include credentials, local paths, file contents, tokens, or logs.',
     'Use only A ResourceRef IDs and Agent IDs present in the supplied A views.',
+    `Every assignee must advertise ${SCIFORGE_PROJECT_RUNTIME_CAPABILITY_ID}; it is injected automatically and is not a user-selectable role.`,
     'Assign only online Agents that meet every required capability.',
     `Trigger: ${JSON.stringify(input.view.projectId)}`,
     `A coordination view: ${JSON.stringify(input.view)}`,

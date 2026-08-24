@@ -17,6 +17,7 @@ import {
   resourceRefIdSchema,
   taskCriterionSchema,
   taskIdSchema,
+  taskSchema,
   timestampSchema,
   userIdSchema,
   workerRequirementSchema
@@ -30,6 +31,8 @@ export const PROJECT_COORDINATOR_CAPABILITY_IDS = Object.freeze({
   projectRecordReview: 'project.coordinator.project-record.review',
   projectResume: 'project.coordinator.project.resume',
   taskInterventionRequest: 'project.coordinator.task.intervention.request',
+  workerTaskDecision: 'project.worker.task.decision',
+  workerAdmissionModeUpdate: 'project.worker.admission-mode.update',
   failManualRecovery: 'project.worker.manual-recovery.fail',
   retryTask: 'project.coordinator.task.retry'
 })
@@ -42,6 +45,8 @@ export const projectCoordinatorStatusSchema = z.object({
   agentId: agentIdSchema.optional(),
   runningWorkerExecutions: z.number().int().nonnegative(),
   pendingWorkerExecutions: z.number().int().nonnegative(),
+  offeredWorkerExecutions: z.number().int().nonnegative(),
+  workerAdmissionMode: z.enum(['manual', 'automatic']),
   pendingCoordinatorPlans: z.number().int().nonnegative()
 }).strict()
 
@@ -62,6 +67,31 @@ const planActionViewSchema = z.object({
   humanRequestId: humanRequestIdSchema.optional(),
   humanRequestExpiresAt: timestampSchema.optional(),
   taskId: taskIdSchema.optional()
+}).strict()
+
+export const projectWorkerTaskViewSchema = z.object({
+  projectId: projectIdSchema.optional(),
+  taskId: taskIdSchema,
+  executionId: executionIdSchema,
+  phase: z.enum([
+    'offered',
+    'queued',
+    'inputs_ready',
+    'agent_started',
+    'agent_completed',
+    'output_uploading',
+    'resource_registering',
+    'outputs_uploaded',
+    'terminal_queued',
+    'succeeded',
+    'failed',
+    'rejected',
+    'manual_recovery'
+  ]),
+  updatedAt: timestampSchema,
+  task: taskSchema.optional(),
+  currentExecution: z.boolean(),
+  recoveryReason: z.string().trim().min(1).max(2_000).optional()
 }).strict()
 
 export const projectCoordinatorPlanViewSchema = z.object({
@@ -97,6 +127,7 @@ export const projectCoordinatorWorkspaceReadInputSchema = z.object({
 
 export const projectCoordinatorWorkspaceSchema = z.object({
   runtime: projectCoordinatorStatusSchema,
+  workerTasks: z.array(projectWorkerTaskViewSchema).max(10_000),
   projects: z.array(projectCoordinatorWorkspaceProjectSchema).max(1_000),
   unavailableProjects: z.array(z.object({
     projectId: projectIdSchema,
@@ -177,6 +208,24 @@ export const projectCoordinatorTaskInterventionOutputSchema = z.object({
   request: humanNeededSchema
 }).strict()
 
+export const projectWorkerTaskDecisionInputSchema = z.object({
+  taskId: taskIdSchema,
+  executionId: executionIdSchema,
+  decision: z.enum(['accepted', 'rejected'])
+}).strict()
+
+export const projectWorkerTaskDecisionOutputSchema = z.object({
+  task: taskSchema
+}).strict()
+
+export const projectWorkerAdmissionModeUpdateInputSchema = z.object({
+  mode: z.enum(['manual', 'automatic'])
+}).strict()
+
+export const projectWorkerAdmissionModeUpdateOutputSchema = z.object({
+  mode: z.enum(['manual', 'automatic'])
+}).strict()
+
 export type ProjectCoordinatorWorkspace = z.infer<typeof projectCoordinatorWorkspaceSchema>
 export type ProjectCoordinatorProjectCreateInput = z.input<typeof projectCoordinatorProjectCreateInputSchema>
 export type ProjectCoordinatorProjectCreate = z.output<typeof projectCoordinatorProjectCreateInputSchema>
@@ -188,6 +237,10 @@ export type ProjectCoordinatorProjectResumeInput = z.input<typeof projectCoordin
 export type ProjectCoordinatorProjectResume = z.output<typeof projectCoordinatorProjectResumeInputSchema>
 export type ProjectCoordinatorTaskInterventionInput = z.input<typeof projectCoordinatorTaskInterventionInputSchema>
 export type ProjectCoordinatorTaskIntervention = z.output<typeof projectCoordinatorTaskInterventionInputSchema>
+export type ProjectWorkerTaskDecisionInput = z.input<typeof projectWorkerTaskDecisionInputSchema>
+export type ProjectWorkerTaskDecision = z.output<typeof projectWorkerTaskDecisionInputSchema>
+export type ProjectWorkerAdmissionModeUpdateInput = z.input<typeof projectWorkerAdmissionModeUpdateInputSchema>
+export type ProjectWorkerAdmissionModeUpdate = z.output<typeof projectWorkerAdmissionModeUpdateInputSchema>
 
 export const workerManualRecoveryFailInputSchema = z.object({
   taskId: taskIdSchema,

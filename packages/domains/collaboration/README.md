@@ -9,6 +9,12 @@ Cloud adapter 与 inbox 转交。Coordinator 和 Worker Runner 均由 B 的
 `@sciforge/domain-project-coordinator` 负责；C 不保留第二套 Task adapter。renderer 只通过
 Capability Broker 调用公开 capability，不使用领域专用 IPC、MCP 或 Host 私有路径。
 
+User 和 Agent 注册不包含 Coordinator/Worker 账号类型，也不接受用户手工
+选择的能力列表。C 从 Host 当前 Agent Runtime 读取真实能力快照，再通过
+heartbeat 和 capability profile 统一上报。同一 Agent 收到某 Project 的
+`project.started` 时在该 Project 中担任 Coordinator；收到另一 Project 的
+`task.offered` 时在该 Task 中担任 Worker。角色不是账号属性。
+
 本地高频状态写入 `<userData>/domains/collaboration/state.json`，使用 0600 原子替换。
 非敏感服务 URL 与稳定 installation ID 保存到 package-scoped settings；user/device
 credential 与短期 pairing poll secret 只保存到 main-only package secret store。状态页、

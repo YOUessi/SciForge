@@ -126,6 +126,13 @@ development or contract-test fixture must declare `"composition": "development-o
 still validates and tests that package, while generated production definition and process
 compositions omit it generically.
 
+An individual contribution declaration may set `"publicRelease": "forbidden"` when that active
+contribution must never enter an official public artifact. Omitted or explicit `"allowed"` keeps
+the ordinary default. Official prebuild and after-pack checks read this policy from the same
+manifest set returned by standard domain discovery and reject any active production contribution
+marked `forbidden`. This is a contribution policy with a concrete release consumer, not a second
+package distribution/composition classification.
+
 ## Renderer contributions
 
 `@sciforge/domain-sdk/renderer-contributions` is the public boundary for package-owned Workbench
@@ -189,7 +196,8 @@ operation:
   limits; packages cannot submit DOM selectors or redaction bounds.
 - `@sciforge/domain-sdk/agent-execution` runs an agent thread through a host-owned runtime while
   exposing only stable request and terminal result data, an optional Host-enforced tool allowlist,
-  plus optional cancellation. A request either starts a thread (with or without a workspace) or
+  optional cancellation, and a read-only capability snapshot derived from the active Runtime.
+  Domain packages cannot supply or toggle that snapshot. A request either starts a thread (with or without a workspace) or
   names an exact runtime/thread pair. Retryable callers reuse one `clientDirectiveId`, which enters
   the same Host directive ledger as desktop messages instead of creating a second execution path.
 - `@sciforge/domain-sdk/package-storage` exposes package-owner-scoped non-secret settings with

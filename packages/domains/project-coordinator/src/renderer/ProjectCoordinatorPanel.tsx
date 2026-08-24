@@ -6,6 +6,7 @@ import {
   CircleDot,
   ClipboardCheck,
   FileText,
+  Inbox,
   Loader2,
   RefreshCw,
   RotateCcw,
@@ -138,8 +139,34 @@ export function ProjectCoordinatorPanel({
             <span>{t('projectCoordinatorAgent')} {shortId(workspace?.runtime.agentId)}</span>
             <span>{t('projectCoordinatorPendingPlans', { count: workspace?.runtime.pendingCoordinatorPlans ?? 0 })}</span>
           </div>
+          <div className="mt-2 flex items-center justify-between gap-2">
+            <span className="text-[11px] text-ds-muted">{t('projectCoordinatorWorkerAdmissionMode')}</span>
+            <div className="inline-flex gap-1" role="group" aria-label={t('projectCoordinatorWorkerAdmissionMode')}>
+              {(['manual', 'automatic'] as const).map((mode) => (
+                <button
+                  key={mode}
+                  type="button"
+                  className={workspace?.runtime.workerAdmissionMode === mode ? PRIMARY : SECONDARY}
+                  aria-pressed={workspace?.runtime.workerAdmissionMode === mode}
+                  disabled={!workspace || busy !== null || workspace.runtime.workerAdmissionMode === mode}
+                  onClick={() => void run(`worker-mode-${mode}`, () => client.updateWorkerAdmissionMode({ mode }))}
+                >{t(mode === 'manual'
+                    ? 'projectCoordinatorWorkerAdmissionManual'
+                    : 'projectCoordinatorWorkerAdmissionAutomatic')}</button>
+              ))}
+            </div>
+          </div>
           {error ? <ErrorMessage message={error} /> : null}
         </section>
+
+        <WorkerTasks
+          tasks={workspace?.workerTasks ?? []}
+          busy={busy}
+          onDecision={(taskId, executionId, decision) => void run(
+            `worker-${taskId}-${executionId}-${decision}`,
+            () => client.decideWorkerTask({ taskId, executionId, decision })
+          )}
+        />
 
         <section className={SECTION} data-coordinator-section="project-entry">
           <SectionTitle icon={<FileText className="h-4 w-4" />}>{t('projectCoordinatorProject')}</SectionTitle>
@@ -217,6 +244,93 @@ export function ProjectCoordinatorPanel({
 }
 
 type ProjectWorkspace = ProjectCoordinatorWorkspace['projects'][number]
+type WorkerTaskWorkspace = ProjectCoordinatorWorkspace['workerTasks'][number]
+
+function WorkerTasks({ tasks, busy, onDecision }: Readonly<{
+  tasks: readonly WorkerTaskWorkspace[]
+  busy: string | null
+  onDecision: (taskId: string, executionId: string, decision: 'accepted' | 'rejected') => void
+}>): ReactElement {
+  const { t } = useTranslation('common')
+  return (
+    <section className={SECTION} data-coordinator-section="worker-tasks">
+      <SectionTitle icon={<Inbox className="h-4 w-4" />}>{t('projectCoordinatorWorkerTasksTitle')}</SectionTitle>
+      {tasks.length ? (
+        <div className="space-y-3">
+          {tasks.map((entry) => (
+            <div key={`${entry.taskId}:${entry.executionId}`} className="border-l-2 border-ds-border pl-2.5 text-xs">
+              <div className="flex items-start justify-between gap-2">
+                <span className="min-w-0 font-medium">
+                  {entry.task?.title ?? t('projectCoordinatorWorkerTaskUnavailable')}
+                </span>
+                <Status value={entry.phase} />
+              </div>
+              {entry.projectId || entry.task ? (
+                <div className="mt-1 text-[11px] text-ds-muted">
+                  {t('projectCoordinatorWorkerTaskSource', {
+                    projectId: shortId(entry.projectId ?? entry.task?.projectId),
+                    agentId: shortId(entry.task?.createdByCoordinatorAgentId)
+                  })}
+                </div>
+              ) : null}
+              {entry.task ? (
+                <>
+                  <p className="mt-1 whitespace-pre-wrap text-[11px] text-ds-muted">
+                    {t('projectCoordinatorWorkerTaskObjective', { objective: entry.task.objective })}
+                  </p>
+                  <div className="mt-2 text-[11px] font-medium">{t('projectCoordinatorWorkerTaskCriteria')}</div>
+                  <ul className="mt-1 list-disc pl-4 text-[11px] text-ds-muted">
+                    {entry.task.completionCriteria.map((criterion) => (
+                      <li key={criterion.criterionId}>{criterion.text}</li>
+                    ))}
+                  </ul>
+                  <div className="mt-2 text-[11px] text-ds-muted">
+                    {t('projectCoordinatorWorkerTaskCloudStatus', { status: entry.task.status })}
+                  </div>
+                </>
+              ) : null}
+              <div className="mt-2 flex justify-end">
+                <Status value={entry.currentExecution
+                  ? t('projectCoordinatorWorkerTaskCurrentExecution')
+                  : t('projectCoordinatorWorkerTaskStaleExecution')} />
+              </div>
+              <div className="mt-1 break-all font-mono text-[10px] text-ds-faint">
+                {t('projectCoordinatorWorkerTaskExecution', { executionId: entry.executionId })}
+              </div>
+              <div className="mt-0.5 text-[10px] text-ds-faint">
+                {t('projectCoordinatorWorkerTaskUpdatedAt', { updatedAt: entry.updatedAt })}
+              </div>
+              {entry.phase === 'manual_recovery' ? (
+                <div className="mt-2 flex gap-1.5 rounded-md border border-amber-500/30 p-2 text-[11px] text-amber-600">
+                  <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                  <span className="break-words">{t('projectCoordinatorWorkerTaskRecoveryReason', {
+                    reason: entry.recoveryReason ?? t('projectCoordinatorWorkerTaskRecoveryReasonUnavailable')
+                  })}</span>
+                </div>
+              ) : null}
+              {entry.phase === 'offered' && entry.currentExecution && entry.task ? (
+                <div className="mt-2 flex gap-2">
+                  <button
+                    type="button"
+                    className={PRIMARY}
+                    disabled={busy !== null}
+                    onClick={() => onDecision(entry.taskId, entry.executionId, 'accepted')}
+                  ><Check className="h-3.5 w-3.5" />{t('projectCoordinatorWorkerTaskAccept')}</button>
+                  <button
+                    type="button"
+                    className={DANGER}
+                    disabled={busy !== null}
+                    onClick={() => onDecision(entry.taskId, entry.executionId, 'rejected')}
+                  ><X className="h-3.5 w-3.5" />{t('projectCoordinatorWorkerTaskReject')}</button>
+                </div>
+              ) : null}
+            </div>
+          ))}
+        </div>
+      ) : <Empty>{t('projectCoordinatorWorkerTasksEmpty')}</Empty>}
+    </section>
+  )
+}
 
 function ProjectOverview({ project, busy, canManage, onResume }: Readonly<{
   project: ProjectWorkspace

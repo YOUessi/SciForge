@@ -37,6 +37,7 @@ import {
 import type { AppCapabilityDependencies } from '../capabilities/app-registry'
 import { CapabilityBroker } from '../capabilities/broker'
 import { defineCapability } from '../capabilities/registry'
+import { createDomainAgentExecutionHost } from '../domain-agent-execution'
 import type { AgentRuntimeAdapter } from '../runtime/agent-runtime/adapter'
 import { createAgentRuntimeHost } from '../runtime/agent-runtime/host'
 import {
@@ -261,6 +262,7 @@ describe('installed Research Checkpoints and Artifact Versions domains', () => {
         occurredAt: '2099-08-11T08:00:00.000Z'
       }
       for (const listener of firstRequired) await listener(beforeTurn)
+      await firstHandoff.markStartDispatching(start)
       await firstHandoff.bindStart(start, watch)
     } finally {
       await firstActivated.dispose()
@@ -457,6 +459,8 @@ async function createProductionCrashComposition(
   let capabilityInvokers: ReturnType<typeof createMainSystemCapabilityInvokerFactory> | undefined
   const catalog = createApplicationDomainCatalog({
     getUserDataDir: () => userDataDir,
+    getDeviceId: () => 'device-crash-replay-test',
+    getAppVersion: () => '0.1.0',
     textSanitizer: { sanitizeText: (value) => value },
     packageStorageFor: createNonSecretPackageStorageForTest(),
     capabilityInvokerFor: (owner) => Object.freeze({
@@ -484,15 +488,15 @@ async function createProductionCrashComposition(
     adapters: [adapter],
     turnArtifacts: handoff
   })
+  const agentExecution = createDomainAgentExecutionHost({
+    runtime: host,
+    defaultRuntimeId: () => 'codex'
+  })
   const activated = await activateMainRuntimeContributions(catalog, {
     userDataDir,
     appRoot: '/app',
     environment: Object.freeze({ NODE_ENV: 'test' }),
-    agentExecution: {
-      run: async () => {
-        throw new Error('Agent execution is unavailable in this checkpoint-only test.')
-      }
-    },
+    agentExecution,
     agentThreads: {
       list: async () => [],
       read: async ({ runtimeId, threadId }) => ({

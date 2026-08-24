@@ -13,7 +13,7 @@ import {
 } from '@sciforge/collaboration-contracts/testing'
 import type { CollaborationBCNodePort } from '@sciforge/domain-collaboration/bc-node-port'
 import type { Coordinator } from './coordinator.js'
-import type { AgentCoordinatorPlanner } from './coordinator-planner.js'
+import { NoCoordinatorActionError, type AgentCoordinatorPlanner } from './coordinator-planner.js'
 import { FileCoordinatorPlanStore } from './coordinator-plan-store.js'
 import { ExecutionFenceError } from './execution-fence.js'
 import type { FileWorkerJournal } from './journal.js'
@@ -100,7 +100,7 @@ test('B workspace does not request the live capability directory for a completed
   assert.equal(workspace.projects[0]?.capabilityError, undefined)
 })
 
-test('B durably queues a Task offer before C may ACK it', async () => {
+test('B durably records a Task offer before C may ACK it without starting AgentRuntime', async () => {
   let handler: Parameters<CollaborationBCNodePort['register']>[0] | undefined
   let woke = 0
   const events: string[] = []
@@ -133,10 +133,11 @@ test('B durably queues a Task offer before C may ACK it', async () => {
     } as unknown as Coordinator,
     workerRunner: {
       recoverPendingWrites: async () => 0,
-      queue: async () => {
-        events.push('journal-queue-start')
+      offer: async () => {
+        events.push('journal-offer-start')
         await queueGate
-        events.push('journal-queue-committed')
+        events.push('journal-offer-committed')
+        return {} as never
       },
       run: async () => { events.push('worker-started') }
     } as unknown as WorkerRunner,
@@ -148,16 +149,69 @@ test('B durably queues a Task offer before C may ACK it', async () => {
   assert.ok(handler)
   const delivery = handler(taskOffer(), new AbortController().signal)
   await new Promise((resolve) => setImmediate(resolve))
-  assert.deepEqual(events, ['journal-queue-start'])
+  assert.deepEqual(events, ['journal-offer-start'])
 
   releaseQueue()
   assert.deepEqual(await delivery, { status: 'completed' })
   await new Promise((resolve) => setImmediate(resolve))
   assert.deepEqual(events, [
-    'journal-queue-start',
-    'journal-queue-committed',
-    'worker-started'
+    'journal-offer-start',
+    'journal-offer-committed'
   ])
+  await runtime.dispose()
+})
+
+test('one local Agent acts as Coordinator or Worker from Project and Task assignments', async () => {
+  let handler: Parameters<CollaborationBCNodePort['register']>[0] | undefined
+  const coordinatorProjects: string[] = []
+  const workerExecutions: Array<readonly [string, string]> = []
+  const coordinatorProjectId = TEST_IDS.projectId
+  const workerProjectId = 'prj_OtherProject001'
+  const runtime = new BCRuntime({
+    node: {
+      register: (candidate) => {
+        handler = candidate
+        return () => { handler = undefined }
+      },
+      current: async () => ({
+        userId: TEST_IDS.userId,
+        agentId: TEST_IDS.agentId,
+        connected: true
+      }),
+      execute: async () => { throw new Error('unused') },
+      executeAsOwner: async () => { throw new Error('unused') },
+      wake: () => undefined
+    },
+    journal: { entries: async () => [] } as unknown as FileWorkerJournal,
+    coordinatorPlans: {
+      get: async () => undefined,
+      list: async () => []
+    } as unknown as FileCoordinatorPlanStore,
+    coordinator: {
+      recoverPendingWrites: async () => 0,
+      plan: async (projectId: string) => {
+        coordinatorProjects.push(projectId)
+        throw new NoCoordinatorActionError('No Task is required for this routing test.')
+      }
+    } as unknown as Coordinator,
+    workerRunner: {
+      recoverPendingWrites: async () => 0,
+      offer: async (_projectId: string, taskId: string, executionId: string) => {
+        workerExecutions.push([taskId, executionId])
+        return {} as never
+      },
+      run: async () => undefined
+    } as unknown as WorkerRunner,
+    plannerFor: () => undefined as unknown as AgentCoordinatorPlanner
+  })
+
+  await runtime.activate()
+  assert.ok(handler)
+  await handler(projectStarted(coordinatorProjectId), new AbortController().signal)
+  await handler(taskOffer(workerProjectId), new AbortController().signal)
+
+  assert.deepEqual(coordinatorProjects, [coordinatorProjectId])
+  assert.deepEqual(workerExecutions, [['tsk_123456789012', 'exe_123456789012']])
   await runtime.dispose()
 })
 
@@ -529,7 +583,103 @@ test('B consumes a completion answer through project.transition when it is not a
   await runtime.dispose()
 })
 
-function taskOffer(): AgentInboxMessage {
+test('manual Worker admission starts only the exact accepted Task execution', async () => {
+  let handler: Parameters<CollaborationBCNodePort['register']>[0] | undefined
+  const calls: string[] = []
+  const runtime = new BCRuntime({
+    node: {
+      register: (candidate) => { handler = candidate; return () => { handler = undefined } },
+      current: async () => ({ userId: TEST_IDS.userId, agentId: TEST_IDS.agentId, connected: true }),
+      execute: async () => { throw new Error('unused') },
+      executeAsOwner: async () => { throw new Error('unused') },
+      wake: () => undefined
+    },
+    journal: { entries: async () => [] } as unknown as FileWorkerJournal,
+    coordinatorPlans: { list: async () => [] } as unknown as FileCoordinatorPlanStore,
+    coordinator: { recoverPendingWrites: async () => 0 } as unknown as Coordinator,
+    workerRunner: {
+      recoverPendingWrites: async () => 0,
+      offer: async (_projectId: string, taskId: string, executionId: string) => {
+        calls.push(`offer:${taskId}:${executionId}`)
+        return {} as never
+      },
+      acceptOffer: async (taskId: string, executionId: string) => {
+        calls.push(`accept:${taskId}:${executionId}`)
+        return taskFixture({ taskId, executionId, status: 'accepted' })
+      },
+      rejectOffer: async () => { throw new Error('must not reject') },
+      run: async (taskId: string, executionId: string) => {
+        calls.push(`run:${taskId}:${executionId}`)
+      }
+    } as unknown as WorkerRunner,
+    workerAdmissionSettings: {
+      mode: async () => 'manual',
+      setMode: async (mode) => mode
+    },
+    plannerFor: () => { throw new Error('unused') }
+  })
+
+  await runtime.activate()
+  assert.ok(handler)
+  await handler(taskOffer(), new AbortController().signal)
+  assert.deepEqual(calls, ['offer:tsk_123456789012:exe_123456789012'])
+
+  const accepted = await runtime.decideWorkerTask({
+    taskId: 'tsk_123456789012',
+    executionId: 'exe_123456789012',
+    decision: 'accepted'
+  })
+  await new Promise((resolve) => setImmediate(resolve))
+
+  assert.equal(accepted.status, 'accepted')
+  assert.deepEqual(calls, [
+    'offer:tsk_123456789012:exe_123456789012',
+    'accept:tsk_123456789012:exe_123456789012',
+    'run:tsk_123456789012:exe_123456789012'
+  ])
+  await runtime.dispose()
+})
+
+test('automatic Worker admission uses the same durable accept path before AgentRuntime', async () => {
+  let handler: Parameters<CollaborationBCNodePort['register']>[0] | undefined
+  const calls: string[] = []
+  const runtime = new BCRuntime({
+    node: {
+      register: (candidate) => { handler = candidate; return () => { handler = undefined } },
+      current: async () => ({ userId: TEST_IDS.userId, agentId: TEST_IDS.agentId, connected: true }),
+      execute: async () => { throw new Error('unused') },
+      executeAsOwner: async () => { throw new Error('unused') },
+      wake: () => undefined
+    },
+    journal: { entries: async () => [] } as unknown as FileWorkerJournal,
+    coordinatorPlans: { list: async () => [] } as unknown as FileCoordinatorPlanStore,
+    coordinator: { recoverPendingWrites: async () => 0 } as unknown as Coordinator,
+    workerRunner: {
+      recoverPendingWrites: async () => 0,
+      offer: async () => { calls.push('offer'); return {} as never },
+      acceptOffer: async () => {
+        calls.push('accept')
+        return taskFixture({ status: 'accepted' })
+      },
+      run: async () => { calls.push('run') }
+    } as unknown as WorkerRunner,
+    workerAdmissionSettings: {
+      mode: async () => 'automatic',
+      setMode: async (mode) => mode
+    },
+    plannerFor: () => { throw new Error('unused') }
+  })
+
+  await runtime.activate()
+  assert.ok(handler)
+  await handler(taskOffer(), new AbortController().signal)
+  await new Promise((resolve) => setImmediate(resolve))
+
+  assert.deepEqual(calls, ['offer', 'accept', 'run'])
+  await runtime.dispose()
+})
+
+function taskOffer(projectId = 'prj_123456789012'): AgentInboxMessage {
   return {
     schemaVersion: 1,
     type: 'inbox_message',
@@ -543,7 +693,7 @@ function taskOffer(): AgentInboxMessage {
     payload: {
       protocolVersion: '1.0',
       type: 'task.offered',
-      projectId: 'prj_123456789012',
+      projectId,
       taskId: 'tsk_123456789012',
       executionId: 'exe_123456789012',
       revision: 1
@@ -551,7 +701,7 @@ function taskOffer(): AgentInboxMessage {
   }
 }
 
-function projectStarted(): AgentInboxMessage {
+function projectStarted(projectId = TEST_IDS.projectId): AgentInboxMessage {
   return {
     schemaVersion: 1,
     type: 'inbox_message',
@@ -563,7 +713,7 @@ function projectStarted(): AgentInboxMessage {
     disposition: 'active',
     createdAt: TEST_TIMESTAMP,
     payload: {
-      protocolVersion: '1.0', type: 'project.started', projectId: TEST_IDS.projectId, revision: 1
+      protocolVersion: '1.0', type: 'project.started', projectId, revision: 1
     }
   }
 }

@@ -90,6 +90,12 @@ export type CapabilityAgentApprovalRequest = Readonly<{
   input: CapabilityJsonValue
   resourceRef?: string
   resourceLabel?: string
+  /** Host-trusted remote policy. Omission is a fail-closed desktop-only request. */
+  remoteApproval?: Readonly<{
+    eligible: boolean
+    safeSummary: string
+    ttlMs?: number
+  }>
 }>
 
 export type CapabilityAgentApprovalDecision = 'allowed' | 'denied' | 'cancelled'
@@ -115,6 +121,9 @@ export type AgentVisualRuntime = Readonly<{
 const agentOperationRefSchema = z.string().regex(/^op_[A-Za-z0-9_-]{20,}$/u)
 const agentSchemaRefSchema = z.string().regex(/^schema_[A-Za-z0-9_-]{20,}$/u)
 const agentResourceRefSchema = z.string().regex(/^res_[A-Za-z0-9_-]{20,}$/u)
+const agentResourceHandleDescriptionSchema = z.object({
+  resourceRef: agentResourceRefSchema
+}).strict()
 
 const agentDiscoverRequestSchema = capabilityDiscoveryQuerySchema.extend({
   operationRef: agentOperationRefSchema.optional(),
@@ -173,15 +182,24 @@ export type AgentCapabilityInvocation = Readonly<{
   completedAt: string
 }>
 
-export type AgentCapabilityEvent = Readonly<{
+type AgentCapabilityEventBase = Readonly<{
   eventId: string
   type: 'resource.changed'
   occurredAt: string
   resourceRef: string
   resourceStatus: 'live' | 'retired'
   resourceKind: string
-  operationRef: string
 }>
+
+export type AgentCapabilityEvent =
+  | Readonly<AgentCapabilityEventBase & {
+      origin: 'capability'
+      operationRef: string
+    }>
+  | Readonly<AgentCapabilityEventBase & {
+      origin: 'provider'
+      operationRef?: never
+    }>
 
 export type CapabilityAgentToolResult =
   | { tool: typeof CAPABILITY_AGENT_TOOL_NAMES.discover; value: AgentOperationDescriptor[] }
@@ -210,6 +228,11 @@ export type CapabilityAgentBroker = Readonly<{
     caller: CapabilityCallerContext,
     resourceRef: string
   ) => CapabilityResourceHandle | Promise<CapabilityResourceHandle>
+  describeResourceHandle: (
+    caller: CapabilityCallerContext,
+    resource: CapabilityResourceHandle
+  ) => z.infer<typeof agentResourceHandleDescriptionSchema> |
+    Promise<z.infer<typeof agentResourceHandleDescriptionSchema>>
   invoke: (
     caller: CapabilityCallerContext,
     request: CapabilityInvocationRequest,
@@ -270,7 +293,7 @@ const toolDefinitions = Object.freeze([
   ),
   defineTool(
     CAPABILITY_AGENT_TOOL_NAMES.look,
-    'Visually inspect through the routed vision model whenever the user request, a referenced template, or a discovered task requirement needs visual understanding or extraction. Omit sourceRef for the caller-bound current SciForge surface and optionally use a targetRef published by surface.current. For an existing workspace file, open it through the canonical Workspace Preview operation and pass the returned resourceRef; for a multi-frame resource, frame is a generic 1-based index. Artifact and snapshot refs may be reused for proof-linked inspection. This tool never accepts file paths. The optional timeoutMs is the single end-to-end budget; omit it initially, and when a retryable timeout reports an exact suggested value, retry the same source and task once with that timeoutMs. If a persisted visual is required, declare capture=snapshot or capture=region. A region capture also requires intent=locate; persist the returned regionRef with sciforge_capture instead of the full source, then inspect the persisted artifact.',
+    'Visually inspect through the routed vision model whenever the user request, a referenced template, or a discovered task requirement needs visual understanding or extraction. Omit sourceRef for the caller-bound current SciForge surface and optionally use a targetRef published by surface.current. For an existing workspace file, open it through the canonical Workspace Preview operation and pass the returned resourceRef. For a multi-frame resource, frame is a generic 1-based index; omitting frame inspects frame 1, not the page currently shown in the UI, so pass the requested document page explicitly. Artifact and snapshot refs may be reused for proof-linked inspection. This tool never accepts file paths. The optional timeoutMs is the single end-to-end budget; omit it initially, and when a retryable timeout reports an exact suggested value, retry the same source and task once with that timeoutMs. If a persisted visual is required, declare capture=snapshot or capture=region. A region capture also requires intent=locate; persist the returned regionRef with sciforge_capture instead of the full source, then inspect the persisted artifact.',
     agentVisualLookInputSchema
   ),
   defineTool(
@@ -433,15 +456,26 @@ export class CapabilityAgentToolSurface {
         this.#assertPrincipalLease(request.context)
         const result: CapabilityAgentToolResult = {
           tool: CAPABILITY_AGENT_TOOL_NAMES.events,
-          value: events.map((event) => ({
-            eventId: event.id,
-            type: event.type,
-            occurredAt: event.occurredAt,
-            resourceRef: event.resourceRef,
-            resourceStatus: event.resourceStatus,
-            resourceKind: event.resourceKind,
-            operationRef: this.#operationRef(cache, this.#descriptorForId(descriptors, event.actionId))
-          }))
+          value: events.map((event): AgentCapabilityEvent => {
+            const common = {
+              eventId: event.id,
+              type: event.type,
+              occurredAt: event.occurredAt,
+              resourceRef: event.resourceRef,
+              resourceStatus: event.resourceStatus,
+              resourceKind: event.resourceKind
+            }
+            return event.origin === 'capability'
+              ? {
+                  ...common,
+                  origin: 'capability',
+                  operationRef: this.#operationRef(
+                    cache,
+                    this.#descriptorForId(descriptors, event.actionId)
+                  )
+                }
+              : { ...common, origin: 'provider' }
+          })
         }
         this.#assertPrincipalLease(request.context)
         return result
@@ -622,45 +656,43 @@ export class CapabilityAgentToolSurface {
         dispatchedEffect = descriptor.effect
         result = await invoke(renewed)
       }
+      if (result.actionId !== descriptor.id) {
+        throw new CapabilityAgentToolError(
+          'capability_identity_mismatch',
+          'The capability broker returned an action identity that did not match the Host-resolved operation.'
+        )
+      }
+      let sanitizedOutput: CapabilityJsonValue
+      let resourceRef: string | undefined
       try {
-        if (result.actionId !== descriptor.id) {
-          throw new CapabilityAgentToolError(
-            'capability_identity_mismatch',
-            'The capability broker returned an action identity that did not match the Host-resolved operation.'
+        this.#assertPrincipalLease(context)
+        sanitizedOutput = await this.#sanitizeOutput(caller, cache, result.output, context)
+        resourceRef = parsed.resourceRef
+        if (result.resource) {
+          resourceRef = await this.#rememberResourceHandle(
+            caller,
+            cache,
+            result.resource,
+            context
           )
         }
         this.#assertPrincipalLease(context)
-        const sanitizedOutput = await this.#sanitizeOutput(caller, cache, result.output, context)
-        let resourceRef = parsed.resourceRef
-        if (result.resource) {
-          this.#assertPrincipalLease(context)
-          const observed = await this.#broker.observe(caller, { resource: result.resource })
-          this.#assertPrincipalLease(context)
-          this.#rememberObservation(cache, observed)
-          resourceRef = observed.resourceRef
-        }
-        this.#assertPrincipalLease(context)
-        return {
-          tool: CAPABILITY_AGENT_TOOL_NAMES.invoke,
-          deliveryEffect: descriptor.effect,
-          value: {
-            capabilityId: descriptor.id,
-            operationRef: parsed.operationRef,
-            output: sanitizedOutput,
-            ...(resourceRef ? { resourceRef } : {}),
-            changed: result.changed,
-            replayed: result.replayed,
-            completedAt: result.completedAt
-          }
-        }
       } catch (error) {
-        if (
-          isMutationEffect(descriptor.effect) &&
-          (isPrincipalChangedError(error) || isOutcomeUnknownError(error))
-        ) {
-          throw outcomeUnknownAgentToolError()
-        }
+        if (isMutationEffect(descriptor.effect)) throw outcomeUnknownAgentToolError()
         throw error
+      }
+      return {
+        tool: CAPABILITY_AGENT_TOOL_NAMES.invoke,
+        deliveryEffect: descriptor.effect,
+        value: {
+          capabilityId: descriptor.id,
+          operationRef: parsed.operationRef,
+          output: sanitizedOutput,
+          ...(resourceRef ? { resourceRef } : {}),
+          changed: result.changed,
+          replayed: result.replayed,
+          completedAt: result.completedAt
+        }
       }
     } catch (error) {
       if (
@@ -723,6 +755,7 @@ export class CapabilityAgentToolSurface {
         `Capability ${descriptor.title} requires an unavailable human confirmation.`
       )
     }
+    const remoteApproval = remoteApprovalPolicy(descriptor)
     const decision = await this.#requestApproval({
       context,
       actionId: descriptor.id,
@@ -733,7 +766,8 @@ export class CapabilityAgentToolSurface {
       effect: descriptor.effect,
       input,
       ...(resourceRef ? { resourceRef } : {}),
-      ...(resourceLabel ? { resourceLabel } : {})
+      ...(resourceLabel ? { resourceLabel } : {}),
+      ...(remoteApproval ? { remoteApproval } : {})
     }, options)
     this.#assertPrincipalLease(context)
     if (decision !== 'allowed') {
@@ -870,6 +904,21 @@ export class CapabilityAgentToolSurface {
     for (const descriptor of observation.operations) this.#operationRef(cache, descriptor)
   }
 
+  async #rememberResourceHandle(
+    caller: CapabilityCallerContext,
+    cache: CallerCache,
+    handle: CapabilityResourceHandle,
+    context: CapabilityAgentToolRequestContext
+  ): Promise<string> {
+    this.#assertPrincipalLease(context)
+    const described = agentResourceHandleDescriptionSchema.parse(
+      await this.#broker.describeResourceHandle(caller, handle)
+    )
+    this.#assertPrincipalLease(context)
+    cache.resources.set(described.resourceRef, handle)
+    return described.resourceRef
+  }
+
   async #sanitizeOutput(
     caller: CapabilityCallerContext,
     cache: CallerCache,
@@ -878,26 +927,26 @@ export class CapabilityAgentToolSurface {
   ): Promise<CapabilityJsonValue> {
     const handle = capabilityResourceHandleSchema.safeParse(value)
     if (handle.success) {
-      this.#assertPrincipalLease(context)
-      const observation = await this.#broker.observe(caller, { resource: handle.data })
-      this.#assertPrincipalLease(context)
-      this.#rememberObservation(cache, observation)
-      return { resourceRef: observation.resourceRef }
+      return {
+        resourceRef: await this.#rememberResourceHandle(caller, cache, handle.data, context)
+      }
     }
     if (isRecord(value) && 'resource' in value) {
       const nestedHandle = capabilityResourceHandleSchema.safeParse(value.resource)
       if (nestedHandle.success) {
-        this.#assertPrincipalLease(context)
-        const observation = await this.#broker.observe(caller, { resource: nestedHandle.data })
-        this.#assertPrincipalLease(context)
-        this.#rememberObservation(cache, observation)
+        const resourceRef = await this.#rememberResourceHandle(
+          caller,
+          cache,
+          nestedHandle.data,
+          context
+        )
         const entries = await Promise.all(Object.entries(value)
           .filter(([key]) => key !== 'resource')
           .map(async ([key, entry]) => [
             key,
             await this.#sanitizeOutput(caller, cache, entry, context)
           ] as const))
-        return { ...Object.fromEntries(entries), resourceRef: observation.resourceRef }
+        return { ...Object.fromEntries(entries), resourceRef }
       }
     }
     if (Array.isArray(value)) {
@@ -917,6 +966,20 @@ export class CapabilityAgentToolSurface {
     const descriptor = descriptors.find((candidate) => candidate.id === actionId)
     if (!descriptor) throw new CapabilityAgentToolError('unknown_operation_ref', 'An event referenced an unavailable operation.')
     return descriptor
+  }
+}
+
+function remoteApprovalPolicy(
+  descriptor: CapabilityDescriptor
+): CapabilityAgentApprovalRequest['remoteApproval'] | undefined {
+  if (descriptor.effect !== 'workspace-write') return undefined
+  return {
+    eligible: true,
+    safeSummary: descriptor.title,
+    // The Collaboration Server enforces a five-minute upper bound from its
+    // own clock. Leave transport and clock-skew headroom so an otherwise
+    // valid request cannot cross that boundary before it is persisted.
+    ttlMs: 4 * 60_000 + 30_000
   }
 }
 
@@ -1057,7 +1120,7 @@ function isOutcomeUnknownError(error: unknown): boolean {
 function outcomeUnknownAgentToolError(): CapabilityAgentToolError {
   return new CapabilityAgentToolError(
     'outcome_unknown',
-    'The Principal changed after capability dispatch; the mutation outcome is unknown and must not be retried blindly.',
+    'The capability mutation completed but its result could not be delivered safely; its outcome must not be retried blindly.',
     { retryable: false }
   )
 }

@@ -16,7 +16,11 @@ import {
   projectCoordinatorTaskInterventionInputSchema,
   projectCoordinatorTaskInterventionOutputSchema,
   projectCoordinatorWorkspaceReadInputSchema,
-  projectCoordinatorWorkspaceSchema
+  projectCoordinatorWorkspaceSchema,
+  projectWorkerAdmissionModeUpdateInputSchema,
+  projectWorkerAdmissionModeUpdateOutputSchema,
+  projectWorkerTaskDecisionInputSchema,
+  projectWorkerTaskDecisionOutputSchema
 } from '../contract.js'
 import {
   createProjectCoordinatorRendererClient,
@@ -74,6 +78,12 @@ test('renderer client uses only B public capabilities and confirms every externa
     action: 'reassign',
     assigneeAgentId: 'agt_replacement1234567890'
   })
+  await client.decideWorkerTask({
+    taskId: 'tsk_offer_current1234567890',
+    executionId: 'exe_offer_current1234567890',
+    decision: 'accepted'
+  })
+  await client.updateWorkerAdmissionMode({ mode: 'automatic' })
 
   assert.deepEqual(calls, [
     {
@@ -123,6 +133,22 @@ test('renderer client uses only B public capabilities and confirms every externa
         assigneeAgentId: 'agt_replacement1234567890'
       },
       options: { approval: { mode: 'confirmation' } }
+    },
+    {
+      actionId: PROJECT_COORDINATOR_CAPABILITY_IDS.workerTaskDecision,
+      effect: 'external-write',
+      input: {
+        taskId: 'tsk_offer_current1234567890',
+        executionId: 'exe_offer_current1234567890',
+        decision: 'accepted'
+      },
+      options: { approval: { mode: 'confirmation' } }
+    },
+    {
+      actionId: PROJECT_COORDINATOR_CAPABILITY_IDS.workerAdmissionModeUpdate,
+      effect: 'external-write',
+      input: { mode: 'automatic' },
+      options: { approval: { mode: 'confirmation' } }
     }
   ])
 })
@@ -139,4 +165,8 @@ test('renderer contracts reuse the strict B schemas without a second wire contra
   assert.equal(projectCoordinatorRendererContracts.projectResume.outputSchema, projectCoordinatorProjectResumeOutputSchema)
   assert.equal(projectCoordinatorRendererContracts.taskIntervention.inputSchema, projectCoordinatorTaskInterventionInputSchema)
   assert.equal(projectCoordinatorRendererContracts.taskIntervention.outputSchema, projectCoordinatorTaskInterventionOutputSchema)
+  assert.equal(projectCoordinatorRendererContracts.workerTaskDecision.inputSchema, projectWorkerTaskDecisionInputSchema)
+  assert.equal(projectCoordinatorRendererContracts.workerTaskDecision.outputSchema, projectWorkerTaskDecisionOutputSchema)
+  assert.equal(projectCoordinatorRendererContracts.workerAdmissionModeUpdate.inputSchema, projectWorkerAdmissionModeUpdateInputSchema)
+  assert.equal(projectCoordinatorRendererContracts.workerAdmissionModeUpdate.outputSchema, projectWorkerAdmissionModeUpdateOutputSchema)
 })

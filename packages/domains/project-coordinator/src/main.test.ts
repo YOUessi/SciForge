@@ -25,6 +25,8 @@ test('B exposes confirmed recovery writes through package-owned capabilities', a
         agentId: failed.assigneeAgentId,
         runningWorkerExecutions: 0,
         pendingWorkerExecutions: 0,
+        offeredWorkerExecutions: 0,
+        workerAdmissionMode: 'manual',
         pendingCoordinatorPlans: 0
       }),
       workspace: async () => { throw new Error('unused') },
@@ -33,6 +35,8 @@ test('B exposes confirmed recovery writes through package-owned capabilities', a
       reviewProjectRecord: async () => { throw new Error('unused') },
       resumeProject: async () => { throw new Error('unused') },
       requestTaskIntervention: async () => { throw new Error('unused') },
+      decideWorkerTask: async () => { throw new Error('unused') },
+      updateWorkerAdmissionMode: async () => { throw new Error('unused') },
       failManualRecovery: async (input) => {
         calls.push(`fail:${input.taskId}:${input.executionId}:${input.journalUpdatedAt}`)
         return failed
@@ -52,6 +56,8 @@ test('B exposes confirmed recovery writes through package-owned capabilities', a
     PROJECT_COORDINATOR_CAPABILITY_IDS.projectRecordReview,
     PROJECT_COORDINATOR_CAPABILITY_IDS.projectResume,
     PROJECT_COORDINATOR_CAPABILITY_IDS.taskInterventionRequest,
+    PROJECT_COORDINATOR_CAPABILITY_IDS.workerTaskDecision,
+    PROJECT_COORDINATOR_CAPABILITY_IDS.workerAdmissionModeUpdate,
     PROJECT_COORDINATOR_CAPABILITY_IDS.failManualRecovery,
     PROJECT_COORDINATOR_CAPABILITY_IDS.retryTask
   ])
@@ -119,6 +125,8 @@ test('Agent Runtime discovers Project creation from natural language and Host ow
       reviewProjectRecord: async () => { throw new Error('unused') },
       resumeProject: async () => { throw new Error('unused') },
       requestTaskIntervention: async () => { throw new Error('unused') },
+      decideWorkerTask: async () => { throw new Error('unused') },
+      updateWorkerAdmissionMode: async () => { throw new Error('unused') },
       failManualRecovery: async () => { throw new Error('unused') },
       retryFailedTask: async () => { throw new Error('unused') }
     })

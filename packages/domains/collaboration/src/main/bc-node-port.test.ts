@@ -68,7 +68,7 @@ test('B/C port rejects valid A commands outside the exact B allowlist at runtime
     },
     executeAsOwner: async () => { throw new Error('unused') },
     wake: () => undefined,
-    registrationChanged: () => undefined
+    projectRuntimeChanged: () => undefined
   })
 
   await assert.rejects(port.execute({
@@ -95,7 +95,7 @@ test('B/C port admits only the formal A commands required for Project finalizati
     },
     executeAsOwner: async () => { throw new Error('unused') },
     wake: () => undefined,
-    registrationChanged: () => undefined
+    projectRuntimeChanged: () => undefined
   })
 
   await port.execute({
@@ -132,7 +132,7 @@ test('B/C Owner port forwards exactly the four Owner interactions and freezes re
       return ownerResponse(request)
     },
     wake: () => undefined,
-    registrationChanged: () => undefined
+    projectRuntimeChanged: () => undefined
   })
   const requests: CollaborationBCOwnerCloudRequest[] = [
     {
@@ -200,7 +200,7 @@ test('B/C Owner port rejects other valid A commands before reaching Owner transp
       throw new Error('must not execute')
     },
     wake: () => undefined,
-    registrationChanged: () => undefined
+    projectRuntimeChanged: () => undefined
   })
   const unauthorized: RestRequest[] = [
     {
@@ -239,7 +239,7 @@ function ownerResponse(request: CollaborationBCOwnerCloudRequest): RestResponse 
   }
 }
 
-function createPort(registrationChanged: (enabled: boolean) => void = () => undefined) {
+function createPort(projectRuntimeChanged: (available: boolean) => void = () => undefined) {
   return new CollaborationBCNodePortImpl({
     current: async () => ({
       userId: TEST_IDS.userId,
@@ -252,6 +252,6 @@ function createPort(registrationChanged: (enabled: boolean) => void = () => unde
     }),
     executeAsOwner: async () => { throw new Error('unused') },
     wake: () => undefined,
-    registrationChanged
+    projectRuntimeChanged
   })
 }

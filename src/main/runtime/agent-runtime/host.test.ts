@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, realpath, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -74,10 +74,6 @@ import type {
   TurnArtifactWatch
 } from '../../services/turn-artifact-outbox'
 import type { TurnArtifactIntentPublisher } from '../../services/turn-artifact-handoff-service'
-import { readWorkspaceFile } from '../../services/workspace-files'
-import { composerReferenceFromWorkspaceReference } from '../../../renderer/src/lib/workspace-reference-composer'
-import { buildComposerFileContextPrompt } from '../../../renderer/src/lib/composer-file-references'
-import { readComposerFileContextEntries } from '../../../renderer/src/lib/composer-file-context'
 import {
   createSettingsMemoryActions,
   type SettingsMemoryRecord,
@@ -163,10 +159,15 @@ function fakeTurnArtifactPublisher(
         deliveryAttemptOrdinal: ordinal,
         deliveryAttemptId,
         boundaryLeaseId: `turn-boundary:${deliveryAttemptId}`,
+        phase: 'prepared' as const,
         key: `start:${ordinal}`,
         registeredAt: '2026-08-15T00:00:00.000Z'
       })
     }),
+    markStartDispatching: vi.fn(async (start) => Object.freeze({
+      ...start,
+      phase: 'dispatching' as const
+    }) as PendingTurnArtifactStart),
     bindStart: vi.fn(async () => true),
     rejectStart: vi.fn(async () => true),
     pendingStarts: vi.fn(async () => []),
@@ -959,6 +960,112 @@ describe('AgentRuntimeHost', () => {
     await rm(root, { recursive: true, force: true })
   })
 
+  it('keeps remote Allow fail-closed and applies one exact eligible Allow or owner Deny through the canonical Broker', async () => {
+    const thread = {
+      id: 'remote-approval-thread',
+      runtimeId: 'codex' as const,
+      title: 'Remote approval',
+      updatedAt: '2026-08-20T00:00:00.000Z'
+    }
+    const host = createAgentRuntimeHost({
+      settings: async () => settings('codex'),
+      adapters: [fakeAdapter('codex', thread)]
+    })
+    const published: Array<{ approvalId: string; remoteEligible: boolean; safeSummary: string; state: string }> = []
+    const dispose = host.subscribeRemoteCapabilityApprovals((approval) => {
+      published.push({
+        approvalId: approval.approvalId,
+        remoteEligible: approval.remoteEligible,
+        safeSummary: approval.safeSummary,
+        state: approval.state
+      })
+    })
+    const desktopOnly = host.requestCapabilityApproval({
+      context: {
+        requestId: 'request-desktop-only',
+        runtimeId: 'codex',
+        threadId: thread.id,
+        turnId: 'turn-desktop-only',
+        callId: 'call-desktop-only'
+      },
+      actionId: 'fixture.external.write',
+      invocationId: 'invocation-desktop-only',
+      mode: 'confirmation',
+      title: 'Sensitive fixture',
+      description: 'Desktop only.',
+      effect: 'external-write',
+      input: { secret: 'must-not-publish' }
+    })
+    const first = published[0]!
+    expect(first.remoteEligible).toBe(false)
+    expect(first.safeSummary).toBe('Sensitive fixture')
+    expect(JSON.stringify(published)).not.toContain('must-not-publish')
+    await expect(host.decideRemoteCapabilityApproval({
+      approvalId: first.approvalId,
+      runtimeId: 'codex',
+      threadId: thread.id,
+      turnId: 'turn-desktop-only',
+      capabilityRequestId: 'invocation-desktop-only',
+      decisionId: 'remote-decision-allow-rejected',
+      decision: 'allow_once'
+    })).resolves.toBe('not_eligible')
+    await expect(host.decideRemoteCapabilityApproval({
+      approvalId: first.approvalId,
+      runtimeId: 'codex',
+      threadId: thread.id,
+      turnId: 'turn-desktop-only',
+      capabilityRequestId: 'invocation-desktop-only',
+      decisionId: 'remote-decision-deny',
+      decision: 'deny_once'
+    })).resolves.toBe('applied')
+    await expect(desktopOnly).resolves.toBe('denied')
+
+    const eligible = host.requestCapabilityApproval({
+      context: {
+        requestId: 'request-eligible',
+        runtimeId: 'codex',
+        threadId: thread.id,
+        turnId: 'turn-eligible',
+        callId: 'call-eligible'
+      },
+      actionId: 'fixture.workspace.write',
+      invocationId: 'invocation-eligible',
+      mode: 'confirmation',
+      title: 'Eligible fixture',
+      description: 'Fixture only.',
+      effect: 'workspace-write',
+      input: { path: 'redacted' },
+      remoteApproval: {
+        eligible: true,
+        safeSummary: '写入脱敏测试结果'
+      }
+    })
+    const second = published.find((approval) => approval.safeSummary === '写入脱敏测试结果')!
+    await expect(host.decideRemoteCapabilityApproval({
+      approvalId: second.approvalId,
+      runtimeId: 'codex',
+      threadId: thread.id,
+      turnId: 'wrong-turn',
+      capabilityRequestId: 'invocation-eligible',
+      decisionId: 'remote-decision-wrong-turn',
+      decision: 'allow_once'
+    })).resolves.toBe('not_pending')
+    const exactDecision = {
+      approvalId: second.approvalId,
+      runtimeId: 'codex' as const,
+      threadId: thread.id,
+      turnId: 'turn-eligible',
+      capabilityRequestId: 'invocation-eligible',
+      decisionId: 'remote-decision-eligible',
+      decision: 'allow_once' as const
+    }
+    await expect(host.decideRemoteCapabilityApproval(exactDecision)).resolves.toBe('applied')
+    await expect(host.decideRemoteCapabilityApproval(exactDecision)).resolves.toBe('already_terminal')
+    await expect(eligible).resolves.toBe('allowed')
+    dispose()
+    host.dispose()
+  })
+
   it('cancels pending capability confirmations on abort, terminal turns, and disposal', async () => {
     const thread = {
       id: 'claude-thread',
@@ -1641,7 +1748,7 @@ describe('AgentRuntimeHost', () => {
           state: { running: false, messageCount: 9 },
           resources: [{
             kind: 'conversation',
-            capability: { resourceRef: 'res_centerabcdefghijklmnopqrstuvwxyz', operations: [] }
+            capability: { resourceRef: 'res_centerabcdefghijklmnopqrstuvwxyz' }
           }]
         },
         {
@@ -1662,7 +1769,7 @@ describe('AgentRuntimeHost', () => {
           resources: [{
             kind: 'workspaceFile',
             role: 'preview-target',
-            capability: { resourceRef: 'res_rightabcdefghijklmnopqrstuvwxyz', operations: [] }
+            capability: { resourceRef: 'res_rightabcdefghijklmnopqrstuvwxyz' }
           }]
         }
       ]
@@ -1773,6 +1880,12 @@ describe('AgentRuntimeHost', () => {
     )
     expect(dispatched?.text).toContain(
       'This includes authorization operations that establish the initial Broker resource.'
+    )
+    expect(dispatched?.text).toContain(
+      'When an exact capability ID is already supplied, pass it unchanged as `capabilityId` with `includeSchema=true` and `limit=1`.'
+    )
+    expect(dispatched?.text).toContain(
+      'Do not replace that exact lookup with text, scope, effect, resource-kind, or provider-family filters.'
     )
     expect(dispatched?.text).toContain(
       'A missing component resourceRef blocks only observation or operations that depend on that current UI resource; it does not block discovery of global native operations that are independent of the current UI resource.'
@@ -4320,19 +4433,14 @@ describe('AgentRuntimeHost', () => {
           path: '/tmp/workspace/src/main.ts',
           relativePath: 'src/main.ts',
           name: 'main.ts',
-          mimeType: 'text/typescript'
-        },
-        {
-          path: '/tmp/outside.ts',
-          relativePath: '../outside.ts',
-          name: 'outside.ts'
+          mimeType: 'text/typescript',
+          ...({ absolutePath: '/tmp/workspace/src/main.ts' } as { absolutePath: string })
         },
         {
           path: '/tmp/workspace/docs/spec.pdf',
           relativePath: 'docs/spec.pdf',
           name: 'spec.pdf',
-          kind: 'pdf',
-          modelRouterObject: true
+          kind: 'pdf'
         }
       ]
     })
@@ -4345,56 +4453,91 @@ describe('AgentRuntimeHost', () => {
             path: 'src/main.ts',
             relativePath: 'src/main.ts',
             name: 'main.ts',
-            mimeType: 'text/typescript',
-            delivery: 'inline_context'
+            mimeType: 'text/typescript'
           },
           {
             path: 'docs/spec.pdf',
             relativePath: 'docs/spec.pdf',
             name: 'spec.pdf',
-            kind: 'pdf',
-            modelRouterObject: true,
-            delivery: 'model_router_object'
+            kind: 'pdf'
           }
         ]
       })
     )
   })
 
-  it('keeps composer-previewed workspace file and directory references consistent across runtimes', async () => {
-    const workspaceRoot = await mkdtemp(join(tmpdir(), 'sciforge-host-workspace-ref-flow-'))
-    await mkdir(join(workspaceRoot, 'docs'), { recursive: true })
-    await writeFile(join(workspaceRoot, 'docs', 'guide.md'), 'Use Vitest for runtime tests.\n', 'utf8')
-    await writeFile(join(workspaceRoot, 'docs', 'notes.txt'), 'Directory notes for all runtimes.\n', 'utf8')
-    const workspaceReferences = new WorkspaceReferenceService()
-    const directoryPreview = await workspaceReferences.preview({ workspaceRoot, path: 'docs' })
-    const filePreview = await workspaceReferences.preview({ workspaceRoot, path: 'docs/guide.md' })
-    expect(directoryPreview.ok).toBe(true)
-    expect(filePreview.ok).toBe(true)
-    if (!directoryPreview.ok || !filePreview.ok) return
-    expect(directoryPreview.preview.contentSummary).toBe('Directory with 2 visible entries.')
-    expect(filePreview.preview.contentSummary).toContain('Use Vitest for runtime tests.')
+  it('rejects unsafe file references instead of silently dropping them', async () => {
+    const adapter = fakeAdapter('codex', {
+      id: 'codex-thread',
+      runtimeId: 'codex',
+      title: 'Codex',
+      updatedAt: '2026-06-10T00:00:00.000Z'
+    })
+    const host = createAgentRuntimeHost({
+      settings: async () => settings('codex'),
+      adapters: [adapter]
+    })
 
-    const composerFileReferences = [
-      composerReferenceFromWorkspaceReference(directoryPreview.preview.reference),
-      composerReferenceFromWorkspaceReference(filePreview.preview.reference)
+    await expect(host.startTurn({
+      runtimeId: 'codex',
+      threadId: 'codex-thread',
+      text: 'Use referenced files',
+      workspace: '/tmp/workspace',
+      fileReferences: [{
+        path: '/tmp/outside.ts',
+        relativePath: '../outside.ts',
+        name: 'outside.ts'
+      }]
+    })).rejects.toThrow('every path must be workspace-relative')
+
+    expect(adapter.startTurn).not.toHaveBeenCalled()
+  })
+
+  it('rejects URI-like workspace references instead of dispatching them', async () => {
+    const adapter = fakeAdapter('codex', {
+      id: 'codex-thread',
+      runtimeId: 'codex',
+      title: 'Codex',
+      updatedAt: '2026-06-10T00:00:00.000Z'
+    })
+    const host = createAgentRuntimeHost({
+      settings: async () => settings('codex'),
+      adapters: [adapter]
+    })
+
+    await expect(host.startTurn({
+      runtimeId: 'codex',
+      threadId: 'codex-thread',
+      text: 'Use referenced files',
+      workspace: '/tmp/workspace',
+      fileReferences: [{
+        path: 'deepseek-file://workspace/secret.ts',
+        relativePath: 'deepseek-file://workspace/secret.ts',
+        name: 'secret.ts'
+      }]
+    })).rejects.toThrow('every path must be workspace-relative')
+
+    expect(adapter.startTurn).not.toHaveBeenCalled()
+  })
+
+  it('keeps path-only workspace file and directory references consistent across runtimes', async () => {
+    const workspaceRoot = '/tmp/workspace'
+    const text = 'Summarize the referenced workspace context.'
+    const fileReferences = [
+      {
+        path: 'docs',
+        relativePath: 'docs',
+        name: 'docs',
+        kind: 'directory' as const
+      },
+      {
+        path: 'docs/guide.md',
+        relativePath: 'docs/guide.md',
+        name: 'guide.md',
+        kind: 'text' as const,
+        mimeType: 'text/markdown'
+      }
     ]
-    expect(composerFileReferences.map((reference) => reference.relativePath)).toEqual(['docs', 'docs/guide.md'])
-    expect(composerFileReferences.every(
-      (reference) => reference.workspaceRoot === directoryPreview.preview.reference.workspaceRoot
-    )).toBe(true)
-    const fileReferences = composerFileReferences.map(({
-      workspaceRoot: _workspaceRoot,
-      ...reference
-    }) => reference)
-    const contextEntries = await readComposerFileContextEntries(composerFileReferences, workspaceRoot, {
-      listWorkspaceReferences: (input) => workspaceReferences.list(input),
-      readWorkspaceFile: (input) => readWorkspaceFile(input)
-    }, { maxDirectoryFiles: 4 })
-    const text = buildComposerFileContextPrompt('Summarize the referenced workspace context.', contextEntries)
-    expect(text).toContain('<workspace_file path="docs" workspace_root=')
-    expect(text).toContain('Expanded files: docs/guide.md, docs/notes.txt')
-    expect(text).toContain('Use Vitest for runtime tests.')
 
     const adapters = (['sciforge', 'codex', 'claude'] as const).map((runtimeId) => fakeAdapter(runtimeId, {
       id: `${runtimeId}-thread`,
@@ -4407,8 +4550,7 @@ describe('AgentRuntimeHost', () => {
         ...settings('codex'),
         workspaceRoot
       }),
-      adapters,
-      services: { workspaceReferences }
+      adapters
     })
 
     for (const runtimeId of ['sciforge', 'codex', 'claude'] as const) {
@@ -4425,22 +4567,20 @@ describe('AgentRuntimeHost', () => {
       expect(adapter.startTurn).toHaveBeenCalledWith(
         expect.anything(),
         expect.objectContaining({
-          text: expect.stringContaining('Directory notes for all runtimes.'),
+          text,
           fileReferences: [
             {
               path: 'docs',
               relativePath: 'docs',
               name: 'docs',
-              kind: 'directory',
-              delivery: 'inline_context'
+              kind: 'directory'
             },
             {
               path: 'docs/guide.md',
               relativePath: 'docs/guide.md',
               name: 'guide.md',
               kind: 'text',
-              mimeType: expect.stringMatching(/^text\//),
-              delivery: 'inline_context'
+              mimeType: 'text/markdown'
             }
           ]
         })
@@ -5579,6 +5719,85 @@ describe('AgentRuntimeHost', () => {
     expect(vi.mocked(publish).mock.calls[0]![0].principal).toEqual(original)
     expect(getPrincipalContext).not.toHaveBeenCalled()
     host.dispose()
+  })
+
+  it('releases an exact completed watch as cancelled when its durable terminal event was lost', async () => {
+    const issuerEpoch = 'issuer-00000000000000000000000000000000'
+    const deliveryAttemptId = `delivery-attempt:${issuerEpoch}:1:00000000000000000000000000000000`
+    const watch: PendingTurnArtifactWatch = Object.freeze({
+      runtimeId: 'codex',
+      threadId: 'codex-thread',
+      turnId: 'turn-completed-without-terminal-event',
+      issuerEpoch,
+      deliveryAttemptId,
+      deliveryAttemptOrdinal: 1,
+      boundaryLeaseId: `turn-boundary:${deliveryAttemptId}`,
+      clientDirectiveId: 'directive-completed-without-terminal-event',
+      inputDigest: 'sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc',
+      bindingSource: 'provider-accepted',
+      principal: null,
+      principalContext: { identityVersion: 1, principal: null },
+      key: 'watch-completed-without-terminal-event',
+      registeredAt: '2026-08-16T00:00:00.000Z'
+    })
+    const codex = fakeAdapter('codex', {
+      id: watch.threadId,
+      runtimeId: 'codex',
+      title: 'Codex',
+      status: 'completed',
+      latestTurnStatus: 'completed',
+      updatedAt: '2026-08-16T00:00:00.000Z'
+    })
+    vi.mocked(codex.snapshot).mockResolvedValue({
+      id: watch.threadId,
+      runtimeId: 'codex',
+      title: 'Codex',
+      status: 'completed',
+      latestTurnStatus: 'completed',
+      latestSeq: 8,
+      updatedAt: '2026-08-16T00:00:00.000Z',
+      turns: [{
+        id: watch.turnId,
+        threadId: watch.threadId,
+        status: 'completed',
+        items: [{
+          id: 'assistant-1',
+          turnId: watch.turnId,
+          kind: 'assistant_message',
+          text: 'The runtime completed but its terminal event was lost during restart.'
+        }]
+      }]
+    })
+    vi.mocked(codex.subscribeEvents).mockImplementation(async function* (_context, input) {
+      if (input.threadId === '__test-never__') {
+        yield { kind: 'heartbeat', runtimeId: 'codex', threadId: input.threadId }
+      }
+      if (input.signal?.aborted) return
+      await new Promise<void>((resolve) => {
+        input.signal?.addEventListener('abort', () => resolve(), { once: true })
+      })
+    })
+    const publish = vi.fn(async (_intent: TurnArtifactIntent) => undefined)
+    const turnArtifacts = fakeTurnArtifactPublisher(publish)
+    vi.mocked(turnArtifacts.pending).mockResolvedValue([watch])
+    const host = createAgentRuntimeHost({
+      settings: async () => settings('codex'),
+      adapters: [codex],
+      turnArtifacts
+    })
+
+    await expect(host.recoverCompletedTurnArtifacts()).resolves.toBe(1)
+    await vi.waitFor(() => expect(turnArtifacts.publishLifecycleSettlement).toHaveBeenCalledWith(
+      expect.objectContaining({
+        runtimeId: watch.runtimeId,
+        threadId: watch.threadId,
+        turnId: watch.turnId,
+        boundaryLeaseId: watch.boundaryLeaseId,
+        state: 'cancelled'
+      })
+    ), { timeout: 3_000 })
+    expect(publish).not.toHaveBeenCalled()
+    await host.dispose()
   })
 
   it('recovers the exact signed-out context revision without current-context backfill', async () => {
@@ -7012,6 +7231,67 @@ describe('AgentRuntimeHost', () => {
       .resolves.toMatchObject({ directives: [{ id: 'directive-uncertain', delivery: 'uncertain' }] })
   })
 
+  it('keeps a queued directive accepted until it reaches the provider dispatch boundary', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'sciforge-host-directives-'))
+    evidenceQueueRoots.push(root)
+    const contextLedger = new RuntimeContextLedgerService(root)
+    const codex = fakeAdapter('codex', {
+      id: 'codex-thread',
+      runtimeId: 'codex',
+      title: 'Codex',
+      updatedAt: '2026-06-10T00:00:00.000Z'
+    })
+    const firstProviderStart = deferred<AgentRuntimeTurnHandle>()
+    vi.mocked(codex.startTurn)
+      .mockReturnValueOnce(firstProviderStart.promise)
+      .mockResolvedValueOnce({ threadId: 'codex-thread', turnId: 'turn-after-queue' })
+    const host = createAgentRuntimeHost({
+      settings: async () => settings('codex'),
+      adapters: [codex],
+      services: { contextLedger },
+      turnArtifacts: fakeTurnArtifactPublisher()
+    })
+
+    const firstStart = host.startTurn({
+      runtimeId: 'codex',
+      threadId: 'codex-thread',
+      text: 'First instruction.',
+      clientDirectiveId: 'directive-first'
+    })
+    await vi.waitFor(() => expect(codex.startTurn).toHaveBeenCalledTimes(1))
+    const firstRejected = expect(firstStart).rejects.toThrow('provider rejected first instruction')
+    const secondStart = host.startTurn({
+      runtimeId: 'codex',
+      threadId: 'codex-thread',
+      text: 'Second instruction.',
+      clientDirectiveId: 'directive-queued'
+    })
+
+    await vi.waitFor(async () => {
+      const ledger = await contextLedger.get({ runtimeId: 'codex', threadId: 'codex-thread' })
+      expect(ledger.directives.find((directive) => directive.id === 'directive-queued'))
+        .toMatchObject({ delivery: 'accepted' })
+    })
+    expect(codex.startTurn).toHaveBeenCalledTimes(1)
+
+    firstProviderStart.reject(Object.assign(new Error('provider rejected first instruction'), {
+      code: 'validation_error'
+    }))
+    await firstRejected
+    await expect(secondStart).resolves.toEqual({
+      threadId: 'codex-thread',
+      turnId: 'turn-after-queue'
+    })
+    await expect(contextLedger.get({ runtimeId: 'codex', threadId: 'codex-thread' }))
+      .resolves.toMatchObject({
+        directives: [
+          { id: 'directive-first', delivery: 'rejected' },
+          { id: 'directive-queued', delivery: 'delivered', turnId: 'turn-after-queue' }
+        ]
+      })
+    await host.dispose()
+  })
+
   it('keeps an ambiguous pending start durable without scanning matching historical text', async () => {
     const issuerEpoch = 'issuer-00000000000000000000000000000000'
     const deliveryAttemptId = `delivery-attempt:${issuerEpoch}:1:00000000000000000000000000000000`
@@ -7027,6 +7307,7 @@ describe('AgentRuntimeHost', () => {
       principal: null,
       principalContext: null,
       workspaceRoot: '/tmp/workspace',
+      phase: 'dispatching',
       key: 'start-1',
       registeredAt: '2026-08-15T00:00:00.000Z'
     })
@@ -7048,6 +7329,70 @@ describe('AgentRuntimeHost', () => {
       settings: async () => settings('codex'), adapters: [codex], turnArtifacts: publisher
     })
     await expect(recovered.recoverCompletedTurnArtifacts()).resolves.toBe(1)
+    expect(publisher.bindStart).not.toHaveBeenCalled()
+    expect(codex.readThreadPage).not.toHaveBeenCalled()
+    await recovered.dispose()
+  })
+
+  it('releases a recovery-safe prepared start without scanning provider history', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'sciforge-host-directives-'))
+    evidenceQueueRoots.push(root)
+    const contextLedger = new RuntimeContextLedgerService(root)
+    const issuerEpoch = 'issuer-00000000000000000000000000000000'
+    const deliveryAttemptId = `delivery-attempt:${issuerEpoch}:1:00000000000000000000000000000000`
+    const start: PendingTurnArtifactStart = Object.freeze({
+      runtimeId: 'codex',
+      threadId: 'codex-thread',
+      clientDirectiveId: 'directive-prepared-recovery',
+      issuerEpoch,
+      deliveryAttemptOrdinal: 1,
+      deliveryAttemptId,
+      boundaryLeaseId: `turn-boundary:${deliveryAttemptId}`,
+      inputDigest: 'sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd',
+      principal: null,
+      principalContext: null,
+      workspaceRoot: '/tmp/workspace',
+      phase: 'prepared',
+      key: 'start-prepared',
+      registeredAt: '2026-08-15T00:00:00.000Z'
+    })
+    await contextLedger.acceptDirective({
+      runtimeId: 'codex',
+      threadId: 'codex-thread',
+      id: start.clientDirectiveId,
+      text: 'Modify the document.'
+    })
+    await contextLedger.beginDirectiveDelivery({
+      runtimeId: 'codex',
+      threadId: 'codex-thread',
+      id: start.clientDirectiveId
+    })
+    const publisher = fakeTurnArtifactPublisher()
+    vi.mocked(publisher.pendingStarts)
+      .mockResolvedValueOnce([start])
+      .mockResolvedValueOnce([])
+    const codex = fakeAdapter('codex', {
+      id: 'codex-thread', runtimeId: 'codex', title: 'Codex', workspace: '/tmp/workspace',
+      updatedAt: '2026-06-10T00:00:00.000Z'
+    })
+    const recovered = createAgentRuntimeHost({
+      settings: async () => settings('codex'),
+      adapters: [codex],
+      services: { contextLedger },
+      turnArtifacts: publisher
+    })
+
+    await expect(recovered.recoverCompletedTurnArtifacts()).resolves.toBe(0)
+    expect(publisher.rejectStart).toHaveBeenCalledWith(start, expect.objectContaining({
+      kind: 'after-turn',
+      state: 'rejected',
+      settlementSource: 'runtime',
+      boundaryLeaseId: start.boundaryLeaseId
+    }))
+    await expect(contextLedger.get({ runtimeId: 'codex', threadId: 'codex-thread' }))
+      .resolves.toMatchObject({
+        directives: [{ id: start.clientDirectiveId, delivery: 'rejected' }]
+      })
     expect(publisher.bindStart).not.toHaveBeenCalled()
     expect(codex.readThreadPage).not.toHaveBeenCalled()
     await recovered.dispose()
@@ -7080,6 +7425,7 @@ describe('AgentRuntimeHost', () => {
       principal: null,
       principalContext: null,
       workspaceRoot: '/tmp/workspace',
+      phase: 'dispatching',
       key: 'start-explicit',
       registeredAt: '2026-08-15T00:00:00.000Z'
     }
@@ -7148,6 +7494,7 @@ describe('AgentRuntimeHost', () => {
       principal: null,
       principalContext: null,
       workspaceRoot: '/tmp/workspace',
+      phase: 'dispatching',
       key: 'start-governed',
       registeredAt: '2026-08-15T00:00:00.000Z'
     }
@@ -7311,6 +7658,7 @@ describe('AgentRuntimeHost', () => {
       principalContext: null,
       workspaceRoot: ownerLocator.path,
       workspaceLocator: ownerLocator,
+      phase: 'dispatching',
       key: 'start-exact-workspace',
       registeredAt: '2026-08-15T00:00:00.000Z'
     }
@@ -7479,6 +7827,90 @@ describe('AgentRuntimeHost', () => {
       ])
     }
     expect(codex.startTurn).toHaveBeenCalledTimes(failurePoint === 'provider' ? 1 : 0)
+  })
+
+  it('durably marks a start dispatching before invoking the provider', async () => {
+    const codex = fakeAdapter('codex', {
+      id: 'codex-thread',
+      runtimeId: 'codex',
+      title: 'Codex',
+      updatedAt: '2026-06-10T00:00:00.000Z'
+    })
+    vi.mocked(codex.startTurn).mockResolvedValue({
+      threadId: 'codex-thread',
+      turnId: 'turn-dispatch-order'
+    })
+    const turnArtifacts = fakeTurnArtifactPublisher()
+    const host = createAgentRuntimeHost({
+      settings: async () => settings('codex'),
+      adapters: [codex],
+      turnArtifacts
+    })
+
+    await host.startTurn({
+      runtimeId: 'codex',
+      threadId: 'codex-thread',
+      text: 'Create the result.',
+      workspace: '/tmp/workspace',
+      clientDirectiveId: 'directive-dispatch-order'
+    })
+
+    expect(turnArtifacts.markStartDispatching).toHaveBeenCalledTimes(1)
+    expect(vi.mocked(turnArtifacts.markStartDispatching).mock.invocationCallOrder[0])
+      .toBeLessThan(vi.mocked(codex.startTurn).mock.invocationCallOrder[0]!)
+    await host.dispose()
+  })
+
+  it('times out a stalled required before-turn subscriber and releases the durable boundary', async () => {
+    vi.useFakeTimers()
+    try {
+      const codex = fakeAdapter('codex', {
+        id: 'codex-thread',
+        runtimeId: 'codex',
+        title: 'Codex',
+        updatedAt: '2026-06-10T00:00:00.000Z'
+      })
+      const turnArtifacts = fakeTurnArtifactPublisher()
+      const host = createAgentRuntimeHost({
+        settings: async () => settings('codex'),
+        adapters: [codex],
+        turnArtifacts
+      })
+      let entered!: () => void
+      const subscriberEntered = new Promise<void>((resolve) => { entered = resolve })
+      host.subscribeRequiredBeforeTurn(() => {
+        entered()
+        return new Promise<void>(() => undefined)
+      })
+
+      const start = host.startTurn({
+        runtimeId: 'codex',
+        threadId: 'codex-thread',
+        text: 'Create the result.',
+        workspace: '/tmp/workspace',
+        clientDirectiveId: 'directive-stalled-preflight'
+      })
+      const rejected = expect(start).rejects.toMatchObject({
+        name: 'AgentRuntimeTurnPreflightError',
+        code: 'runtime_before_turn_barrier_failed',
+        retryable: true
+      })
+      await subscriberEntered
+      await vi.advanceTimersByTimeAsync(60_000)
+
+      await rejected
+      expect(codex.startTurn).not.toHaveBeenCalled()
+      expect(turnArtifacts.publishLifecycleSettlement).toHaveBeenCalledWith(
+        expect.objectContaining({
+          kind: 'after-turn',
+          state: 'rejected',
+          clientDirectiveId: 'directive-stalled-preflight'
+        })
+      )
+      await host.dispose()
+    } finally {
+      vi.useRealTimers()
+    }
   })
 
   it('mints a new delivery attempt when the same directive retries after definite rejection', async () => {

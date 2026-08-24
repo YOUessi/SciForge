@@ -19,6 +19,7 @@ import {
   toHumanAnswer,
   toHumanNeeded,
   toInboxMessage,
+  toManagedContainer,
   toParticipant,
   toProject,
   toProjectEndpointBinding,
@@ -211,6 +212,27 @@ async function dispatch(command: RestRequest, actor: AuthContext | null, options
         query: command.query, cursor: command.cursor, limit: command.limit })
       return response(command, { type: 'endpoint.locator_page', ...page })
     }
+    case 'managed_container.ensure': {
+      const user = requiredUser(actor)
+      return entityResponse(command, toManagedContainer(await service.ensureManagedContainer(user, command)))
+    }
+    case 'managed_container.get': {
+      return entityResponse(command, toManagedContainer(
+        await service.getManagedContainer(requiredActor(actor), command.managedContainerId)
+      ))
+    }
+    case 'managed_container.list': {
+      return collectionResponse(command, (await service.listManagedContainers(requiredUser(actor))).map(toManagedContainer))
+    }
+    case 'managed_container.inspect': {
+      return entityResponse(command, toManagedContainer(await service.inspectManagedContainer(requiredUser(actor), command)))
+    }
+    case 'managed_container.reconcile': {
+      return entityResponse(command, toManagedContainer(await service.reconcileManagedContainer(requiredUser(actor), command)))
+    }
+    case 'managed_container.archive': {
+      return entityResponse(command, toManagedContainer(await service.archiveManagedContainer(requiredUser(actor), command)))
+    }
     case 'participant.update_primary': return entityResponse(command, toParticipant(await service.selectPrimary(requiredUser(actor), {
       primaryHumanEndpointId: command.primaryHumanEndpointId,
       primaryAgentId: command.primaryAgentId, expectedRevision: command.expectedRevision,
@@ -224,6 +246,18 @@ async function dispatch(command: RestRequest, actor: AuthContext | null, options
     case 'projection.list': return collectionResponse(command,
       (await service.listProjections(requiredActor(actor), command.ownerUserId)).map(toProjection))
     case 'projection.update': return entityResponse(command, toProjection(await service.updateProjection(requiredUser(actor), command)))
+    case 'capability.approval.create': {
+      const created = await service.createRemoteCapabilityApproval(requiredAgent(actor), command)
+      return response(command, { type: 'capability.approval.created', approval: created.approval })
+    }
+    case 'capability.approval.result': {
+      const result = await service.reportRemoteCapabilityApprovalResult(requiredAgent(actor), command)
+      return response(command, { type: 'rest.entity', entity: result.entity })
+    }
+    case 'capability.approval.withdraw': {
+      const result = await service.withdrawRemoteCapabilityApproval(requiredAgent(actor), command)
+      return response(command, { type: 'rest.entity', entity: result.entity })
+    }
     case 'projection.message.publish': {
       const device = requiredAgent(actor)
       await service.publishProjectionMessage(device, command)

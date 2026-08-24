@@ -16,6 +16,8 @@ import {
   type ProviderEvent,
   type ProviderLocator,
   type ProviderSendRequest,
+  type ProviderSendResult,
+  type ProviderUpdateMessageRequest,
   type ProviderVerifyIdentityRequest,
   type ProviderVerifyIdentityResult
 } from '@sciforge/collaboration-contracts'
@@ -23,14 +25,14 @@ import {
 import type { ProviderDirectory } from './api.js'
 import type { AuthContext, HumanEndpointActor } from './auth.js'
 import { AuthenticationService } from './auth.js'
-import { stableDigest } from './crypto.js'
+import { newId, stableDigest } from './crypto.js'
 import { CollaborationServiceError } from './errors.js'
 import {
   createInstalledHumanEndpointProviders,
   installedHumanEndpointProviderDefinitions,
   type InstalledHumanEndpointProviderDefinition
 } from './generated/installed-human-endpoint-providers.js'
-import type { StoredEndpoint, StoredInboxMessage } from './model.js'
+import type { StoredEndpoint, StoredInboxMessage, StoredManagedContainer, StoredManagedContainerJob } from './model.js'
 import type { SqlPool } from './postgres.js'
 import type { CollaborationRepository } from './repository.js'
 import { ProviderRuntimeStore, type ProviderDeliveryState } from './provider-runtime-store.js'
@@ -40,6 +42,19 @@ const MAX_PROVIDER_CONFIG_BYTES = 256 * 1024
 const MAX_SECRET_BYTES = 64 * 1024
 const MAX_HTTP_RESPONSE_BYTES = 16 * 1024 * 1024
 const DEFAULT_OUTBOX_POLL_MS = 1_000
+const MANAGED_CONTAINER_JOB_LEASE_MS = 10 * 60_000
+
+function managedContainerRef(container: StoredManagedContainer) {
+  if (!container.externalContainerId) {
+    throw new CollaborationServiceError('validation_failed', 'Managed Channel has no external container ID.')
+  }
+  return {
+    type: 'provider_managed_container_ref' as const,
+    provider: container.provider,
+    realmId: container.realmId,
+    containerId: container.externalContainerId
+  }
+}
 
 export type ProviderConfiguration = Readonly<{
   providers: Readonly<Record<string, Readonly<Record<string, string | number | boolean>>>>
@@ -78,9 +93,21 @@ type ProviderRuntimeService = Pick<CollaborationService,
   | 'pullInbox'
   | 'ackInboxMessage'
   | 'recordRejectedBoundary'
+  | 'decideRemoteCapabilityApproval'
+  | 'confirmRemoteApprovalCard'
+  | 'enqueueRemoteApprovalFallback'
+  | 'expireRemoteCapabilityApprovals'
 >
 
-type ProviderRuntimeRepository = Pick<CollaborationRepository, 'getEndpoint' | 'getInboxCursor'>
+type ProviderRuntimeRepository = Pick<CollaborationRepository,
+  | 'getEndpoint'
+  | 'getInboxCursor'
+  | 'getManagedContainer'
+  | 'getManagedContainerForOwner'
+  | 'claimManagedContainerJobs'
+  | 'completeManagedContainerJob'
+  | 'failManagedContainerJob'
+>
 type ProviderRuntimeAuthentication = Pick<AuthenticationService, 'resolveProviderIdentity'>
 
 export type ProviderRuntimeOptions = Readonly<{
@@ -104,6 +131,7 @@ export class DefaultCollaborationProviderRuntime implements CollaborationProvide
   private readonly now: () => Date
   private readonly outboxPollMs: number
   private readonly pumpTasks = new Set<Promise<void>>()
+  private readonly managedContainerWorkerId = newId('mcw')
   private abortController: AbortController | undefined
 
   constructor(options: ProviderRuntimeOptions) {
@@ -139,14 +167,44 @@ export class DefaultCollaborationProviderRuntime implements CollaborationProvide
     }
     const provider = this.providers.get(endpoint.provider)
     if (!provider) throw new CollaborationServiceError('resource_offline', 'The endpoint provider is not installed or configured.')
+    const container = await this.repository.getManagedContainerForOwner(
+      input.actor.userId,
+      endpoint.provider,
+      endpoint.realmId
+    )
+    const requiresManagedContainer = provider.contract.capabilities.managedContainers === true
+    if (requiresManagedContainer && (
+      !container ||
+      container.humanEndpointId !== endpoint.humanEndpointId ||
+      container.status !== 'active' ||
+      !container.externalContainerId
+    )) {
+      throw new CollaborationServiceError(
+        'permission_denied',
+        'Locator discovery requires the authenticated user\'s active managed Channel.'
+      )
+    }
     const result = await provider.listLocators({
       protocolVersion: CURRENT_PROTOCOL_VERSION,
       type: 'provider.locator.list',
       realmId: endpoint.realmId,
+      ...(container?.externalContainerId
+        ? { container: managedContainerRef(container), containerDisplayName: container.displayName }
+        : {}),
       ...(input.query === undefined ? {} : { query: input.query }),
       ...(input.cursor === undefined ? {} : { cursor: input.cursor }),
       limit: input.limit
     })
+    if (result.locators.some((locator) => (
+      locator.provider !== endpoint.provider ||
+      locator.realmId !== endpoint.realmId ||
+      (requiresManagedContainer && locator.containerId !== container?.externalContainerId)
+    ))) {
+      throw new CollaborationServiceError(
+        'permission_denied',
+        'Provider locator discovery returned a target outside the authenticated user\'s managed Channel.'
+      )
+    }
     return {
       locators: result.locators,
       ...(result.nextCursor === undefined ? {} : { nextCursor: result.nextCursor })
@@ -161,6 +219,7 @@ export class DefaultCollaborationProviderRuntime implements CollaborationProvide
       this.track(this.runEventPump(provider, abortController.signal))
     }
     this.track(this.runOutboxPump(abortController.signal))
+    this.track(this.runManagedContainerPump(abortController.signal))
   }
 
   async stop(): Promise<void> {
@@ -243,6 +302,8 @@ export class DefaultCollaborationProviderRuntime implements CollaborationProvide
         })
       } else if (event.type === 'provider.human_answer.responded') {
         await this.handleHumanAnswerResponded(event, claimEventId)
+      } else if (event.type === 'provider.remote_approval.responded') {
+        await this.handleRemoteApprovalResponded(event, claimEventId)
       } else if (event.type === 'provider.locator.changed') {
         await this.service.applyProviderLocatorChange({ previousLocator: event.previousLocator,
           currentLocator: event.currentLocator, providerEventId: claimEventId })
@@ -364,9 +425,27 @@ export class DefaultCollaborationProviderRuntime implements CollaborationProvide
     })
   }
 
+  private async handleRemoteApprovalResponded(
+    event: Extract<ProviderEvent, { type: 'provider.remote_approval.responded' }>,
+    claimEventId: string
+  ): Promise<void> {
+    const actor = await this.authentication.resolveProviderIdentity(
+      event.identity.provider,
+      event.identity.realmId,
+      event.identity.providerUserId
+    )
+    await this.service.decideRemoteCapabilityApproval(actor, {
+      approvalReference: event.approvalReference,
+      decision: event.decision,
+      sourceLocator: event.locator,
+      providerEventId: claimEventId
+    })
+  }
+
   private async runOutboxPump(signal: AbortSignal): Promise<void> {
     while (!signal.aborted) {
       try {
+        await this.service.expireRemoteCapabilityApprovals()
         const endpointIds = await this.store.listPendingEndpointIds()
         for (const endpointId of endpointIds) {
           if (signal.aborted) break
@@ -382,6 +461,164 @@ export class DefaultCollaborationProviderRuntime implements CollaborationProvide
       }
       await abortableDelay(this.outboxPollMs, signal)
     }
+  }
+
+  private async runManagedContainerPump(signal: AbortSignal): Promise<void> {
+    while (!signal.aborted) {
+      try {
+        const now = this.timestamp()
+        const jobs = await this.repository.claimManagedContainerJobs(
+          this.managedContainerWorkerId,
+          now,
+          new Date(new Date(now).getTime() + MANAGED_CONTAINER_JOB_LEASE_MS).toISOString(),
+          10
+        )
+        for (const job of jobs) {
+          if (signal.aborted) break
+          await this.executeManagedContainerJob(job)
+        }
+      } catch (error) {
+        if (!signal.aborted) await this.recordRuntimeFailure('gateway', error)
+      }
+      await abortableDelay(this.outboxPollMs, signal)
+    }
+  }
+
+  private async executeManagedContainerJob(job: StoredManagedContainerJob): Promise<void> {
+    const current = await this.repository.getManagedContainer(job.managedContainerId)
+    if (!current) {
+      await this.repository.failManagedContainerJob({
+        jobId: job.jobId,
+        workerId: this.managedContainerWorkerId,
+        expectedAttemptCount: job.attemptCount,
+        safeErrorCode: 'managed_container_missing',
+        failedAt: this.timestamp()
+      })
+      return
+    }
+    if (current.revision !== job.desiredRevision) {
+      await this.repository.failManagedContainerJob({
+        jobId: job.jobId,
+        workerId: this.managedContainerWorkerId,
+        expectedAttemptCount: job.attemptCount,
+        safeErrorCode: 'managed_container_job_superseded',
+        failedAt: this.timestamp()
+      })
+      return
+    }
+    const endpoint = await this.repository.getEndpoint(current.humanEndpointId)
+    if (
+      !endpoint || endpoint.status !== 'active' || endpoint.userId !== current.ownerUserId ||
+      endpoint.provider !== current.provider || endpoint.realmId !== current.realmId ||
+      endpoint.providerUserId !== current.ownerProviderUserId
+    ) {
+      await this.failManagedContainerJob(job, current, 'managed_container_owner_endpoint_invalid', false)
+      return
+    }
+    const provider = this.providers.get(current.provider)
+    if (!provider || !provider.contract.capabilities.managedContainers || !provider.manageContainer) {
+      await this.failManagedContainerJob(job, current, 'managed_container_provider_unavailable', false)
+      return
+    }
+    const ownerIdentity = {
+      type: 'provider_identity' as const,
+      provider: current.provider,
+      realmId: current.realmId,
+      providerUserId: current.ownerProviderUserId
+    }
+    try {
+      const result = await provider.manageContainer(job.operation === 'ensure'
+        ? {
+            protocolVersion: CURRENT_PROTOCOL_VERSION,
+            type: 'provider.managed_container.ensure',
+            realmId: current.realmId,
+            ownerIdentity,
+            policy: current.policy,
+            stableKey: current.stableKey,
+            displayName: current.displayName
+          }
+        : job.operation === 'inspect'
+          ? {
+              protocolVersion: CURRENT_PROTOCOL_VERSION,
+              type: 'provider.managed_container.inspect',
+              realmId: current.realmId,
+              ownerIdentity,
+              policy: current.policy,
+              container: managedContainerRef(current)
+            }
+          : job.operation === 'reconcile'
+          ? {
+              protocolVersion: CURRENT_PROTOCOL_VERSION,
+              type: 'provider.managed_container.reconcile',
+              realmId: current.realmId,
+              ownerIdentity,
+              policy: current.policy,
+              container: managedContainerRef(current),
+              displayName: current.displayName
+            }
+          : {
+              protocolVersion: CURRENT_PROTOCOL_VERSION,
+              type: 'provider.managed_container.archive',
+              realmId: current.realmId,
+              ownerIdentity,
+              policy: current.policy,
+              container: managedContainerRef(current)
+            })
+      const completedAt = this.timestamp()
+      const updated: StoredManagedContainer = {
+        ...current,
+        externalContainerId: result.container.containerId,
+        displayName: result.displayName,
+        status: result.status,
+        observedChecks: result.checks,
+        lastVerifiedAt: result.observedAt,
+        ...(result.safeIssueCodes[0]
+          ? { safeErrorCode: result.safeIssueCodes[0] }
+          : { safeErrorCode: undefined }),
+        revision: current.revision + 1,
+        updatedAt: completedAt
+      }
+      await this.repository.completeManagedContainerJob({
+        jobId: job.jobId,
+        workerId: this.managedContainerWorkerId,
+        expectedAttemptCount: job.attemptCount,
+        container: updated,
+        expectedContainerRevision: current.revision,
+        completedAt
+      })
+    } catch (error) {
+      const classification = classifyProviderRuntimeError(error)
+      const retry = isRetryableProviderRuntimeError(error) && job.attemptCount < 5
+      await this.failManagedContainerJob(job, current, classification.errorCode, retry)
+    }
+  }
+
+  private async failManagedContainerJob(
+    job: StoredManagedContainerJob,
+    current: StoredManagedContainer,
+    safeErrorCode: string,
+    retry: boolean
+  ): Promise<void> {
+    const failedAt = this.timestamp()
+    const retryAt = retry
+      ? new Date(new Date(failedAt).getTime() + Math.min(60_000, 1_000 * 2 ** Math.min(job.attemptCount, 6))).toISOString()
+      : undefined
+    const updated: StoredManagedContainer | undefined = retry ? undefined : {
+      ...current,
+      status: 'failed',
+      safeErrorCode,
+      revision: current.revision + 1,
+      updatedAt: failedAt
+    }
+    await this.repository.failManagedContainerJob({
+      jobId: job.jobId,
+      workerId: this.managedContainerWorkerId,
+      expectedAttemptCount: job.attemptCount,
+      safeErrorCode,
+      ...(retryAt ? { retryAt } : {}),
+      failedAt,
+      ...(updated ? { container: updated, expectedContainerRevision: current.revision } : {})
+    })
   }
 
   private async flushEndpoint(endpointId: string): Promise<void> {
@@ -410,6 +647,7 @@ export class DefaultCollaborationProviderRuntime implements CollaborationProvide
       const prior = await this.store.readDelivery(endpoint.provider, request.clientMessageId)
       if (prior && !deliveryAttemptDue(prior, this.timestamp())) {
         if (prior.terminal) {
+          await this.enqueueTerminalUpdateFallback(message, request, prior.result)
           await this.ackDeliveredMessage(actor, message)
           continue
         }
@@ -417,12 +655,34 @@ export class DefaultCollaborationProviderRuntime implements CollaborationProvide
       }
       const result = prior?.result.type === 'provider.send.succeeded'
         ? prior.result
-        : providerSendResultSchema.parse(await provider.send(request))
+        : providerSendResultSchema.parse(await (
+            request.type === 'provider.update.message'
+              ? provider.updateMessage?.(request) ?? Promise.resolve({
+                  protocolVersion: CURRENT_PROTOCOL_VERSION,
+                  type: 'provider.send.failed' as const,
+                  clientMessageId: request.clientMessageId,
+                  retryable: false,
+                  providerErrorCode: 'operation_unsupported',
+                  safeMessage: 'The provider cannot update messages.'
+                })
+              : provider.send(request)
+          ))
       const persisted = await this.store.readDelivery(endpoint.provider, request.clientMessageId)
       if (!persisted || (prior && persisted.attemptCount === prior.attemptCount && result.type === 'provider.send.failed')) {
         await this.store.recordDelivery(endpoint.provider, request.clientMessageId, result)
       }
       if (result.type === 'provider.send.succeeded' || !result.retryable) {
+        if (
+          result.type === 'provider.send.succeeded'
+          && message.messageType === 'provider.notification.outbound'
+          && typeof message.payload.remoteApprovalId === 'string'
+        ) {
+          await this.service.confirmRemoteApprovalCard(
+            message.payload.remoteApprovalId,
+            result.providerMessageId
+          )
+        }
+        await this.enqueueTerminalUpdateFallback(message, request, result)
         await this.ackDeliveredMessage(actor, message)
         continue
       }
@@ -477,6 +737,26 @@ export class DefaultCollaborationProviderRuntime implements CollaborationProvide
       inboxMessageId: message.messageId,
       sequence: message.sequence,
       idempotencyKey: `idem_provider_ack_${stableDigest(message.messageId)}`
+    })
+  }
+
+  private async enqueueTerminalUpdateFallback(
+    message: StoredInboxMessage,
+    request: ProviderSendRequest | ProviderUpdateMessageRequest,
+    result: ProviderSendResult
+  ): Promise<void> {
+    if (
+      result.type !== 'provider.send.failed'
+      || result.retryable
+      || request.type !== 'provider.update.message'
+      || typeof message.payload.remoteApprovalId !== 'string'
+      || typeof message.payload.fallbackText !== 'string'
+    ) return
+    await this.service.enqueueRemoteApprovalFallback({
+      remoteApprovalId: message.payload.remoteApprovalId,
+      locator: request.locator,
+      text: message.payload.fallbackText,
+      idempotencyKey: `idem_remote_fallback_${stableDigest(message.messageId)}`
     })
   }
 
@@ -706,8 +986,28 @@ async function providerHttp(request: HumanEndpointProviderHttpRequest): Promise<
   }
 }
 
-function outboundRequest(message: StoredInboxMessage, maxTextLength: number): ProviderSendRequest | undefined {
+function outboundRequest(
+  message: StoredInboxMessage,
+  maxTextLength: number
+): ProviderSendRequest | ProviderUpdateMessageRequest | undefined {
   const payload = message.payload
+  if (
+    message.messageType === 'provider.message.update.outbound'
+    && payload.type === 'provider.message.update.outbound'
+    && typeof payload.providerMessageId === 'string'
+    && typeof payload.text === 'string'
+  ) {
+    const locator = providerLocatorSchema.safeParse(payload.locator)
+    if (!locator.success) return undefined
+    return {
+      protocolVersion: CURRENT_PROTOCOL_VERSION,
+      type: 'provider.update.message',
+      locator: locator.data,
+      providerMessageId: payload.providerMessageId,
+      clientMessageId: message.messageId,
+      text: payload.text
+    }
+  }
   if (message.messageType === 'provider.command.result.outbound' &&
       payload.type === 'provider.command.result.outbound' && typeof payload.text === 'string') {
     const recipient = providerDirectRecipientSchema.safeParse(payload.recipient)
@@ -743,7 +1043,10 @@ function outboundRequest(message: StoredInboxMessage, maxTextLength: number): Pr
     type: 'provider.send.message',
     locator: locator.data,
     clientMessageId: message.messageId,
-    text
+    text,
+    ...(payload.type === 'projection.message.outbound' && payload.kind === 'assistant_progress'
+      ? { presentation: { disposition: 'collapsible' as const, summary: '中间进展' } }
+      : {})
   }
 }
 
@@ -756,6 +1059,7 @@ function eventRealmId(event: ProviderEvent): string | undefined {
     case 'provider.challenge.responded':
     case 'provider.challenge.invalid':
     case 'provider.human_answer.responded': return event.identity.realmId
+    case 'provider.remote_approval.responded': return event.identity.realmId
     case 'provider.locator.changed': return event.currentLocator.realmId
     case 'provider.lifecycle.changed': return undefined
   }
@@ -768,6 +1072,7 @@ function eventDedupeKey(event: ProviderEvent): string {
     case 'provider.message.deleted':
     case 'provider.message.reaction':
     case 'provider.human_answer.responded': return event.providerMessageId
+    case 'provider.remote_approval.responded': return event.providerMessageId
     case 'provider.locator.changed':
     case 'provider.challenge.responded':
     case 'provider.challenge.invalid':
