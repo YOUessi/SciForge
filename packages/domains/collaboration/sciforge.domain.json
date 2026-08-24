@@ -9,7 +9,7 @@
   "module": {
     "id": "sciforge.collaboration",
     "displayName": "Collaboration",
-    "version": "1.0.0",
+    "version": "1.1.0",
     "hostApi": {
       "minimum": "1.4.0",
       "maximumExclusive": "2.0.0"
@@ -20,7 +20,7 @@
     "collaboration.bc-service": {
       "location": "main.internal-service-descriptor",
       "serviceId": "collaboration.bc-node",
-      "contractVersion": "1.0.0",
+      "contractVersion": "1.1.0",
       "allowedConsumerModuleIds": [
         "sciforge.project-coordinator"
       ]
@@ -59,7 +59,7 @@
         {
           "kind": "main.extension",
           "id": "collaboration.bc-service",
-          "version": "1.0.0"
+          "version": "1.1.0"
         }
       ]
     },

@@ -1,42 +1,65 @@
 # Project Coordinator and Worker Runner
 
-Backend-only B package. It owns Coordinator planning/validation, Worker execution,
-and durable journal/outbox behavior. It consumes ports owned by A (Cloud), C
-(current Principal), and E (portable Content Space materialization and transfer).
+`@sciforge/domain-project-coordinator` is the independently owned B domain
+package. Its Coordinator, Worker Runner, durable journal/outbox, public
+contracts, backend entrypoint, and optional renderer entrypoint are released at
+one package version. Installing or removing B uses the standard domain manifest
+and generated composition path; the host does not contain a B-specific feature
+map.
 
-Desktop lifecycle composition consumes C's public `collaboration.bc-node` service.
-Task offers are durably queued before Inbox ACK, then executed in the background.
-Coordinator plans are generated with stable Host Agent directives. B uses A's
-public proposal-digest helper to create the exact confirmation binding.
+## Responsibilities
 
-The Worker journal and lock identity is `(taskId, executionId)`. Agent start and
-upload-start markers are persisted before side effects, so recovery cannot rerun
-an Agent or duplicate an upload whose outcome is unknown. Every A progress,
-ResourceRef, and terminal write checks the current execution fence before send.
+- Read A's authoritative Project coordination view and capability directory.
+- Use the Host Agent Runtime to turn a Project goal into a structured Plan,
+  Task proposals, Worker recommendations, and recommendation reasons.
+- Route owner-governed decisions through A `HumanNeeded` and immutable
+  confirmations before creating, retrying, reassigning, cancelling, accepting,
+  or completing governed work.
+- Run assigned Tasks locally through the Worker Runner while keying locks,
+  recovery, and journal state by `(taskId, executionId)`.
+- Recheck the current A execution fence before progress, ResourceRef, and
+  terminal writes; replay an uncertain A write only with the same idempotency
+  key and payload.
+- Submit successful work only as `StructuredTaskResult`, containing summary,
+  criterion evidence, A ResourceRef IDs, and an optional log summary.
 
-An execution whose Agent completion is unknown remains in `manual_recovery` until
-an operator explicitly confirms `project.worker.manual-recovery.fail`. The command
-requires the exact inspected journal timestamp, rechecks the A execution and
-assignee fence, and durably transitions only that execution to `failed`; it never
-starts the Agent again. After A records the failure, the Coordinator may explicitly
-confirm `project.coordinator.task.retry`. That command accepts only the current
-failed execution and asks A to create the replacement execution on the same Worker.
-Timeout recovery replays only the exact durable retry key and payload so A's
-idempotency receipt, rather than B-side inference, resolves the outcome.
+## Project Creation And UI
 
-Task proposal confirmation calls `human.needed.create` with the digest produced by
-`@sciforge/collaboration-contracts`. This package does not copy A Server hashing logic.
+Project creation follows the canonical Agent Runtime natural-language
+capability. B does not ship or retain a second manual Project-creation form.
 
-For Project finalization, B reviews the automatic `task_result` ProjectRecord against
-the fenced Task and its complete criterion-ID set. Once every Task has an accepted
-result, B submits one deterministic `summary` record and keeps its Inbox event
-unacknowledged until the Owner formally accepts that summary. B then requests the
-Owner's `project.complete` confirmation and consumes that one-time confirmation
-through `project.transition(completed)`. The Coordinator Agent never exercises Owner
-record-review authority. A rejected result or completion request returns to the normal
-Coordinator planning path.
+The optional B renderer is a view and decision surface for Project state, Plan,
+members and Workers, recommendation reasons, HumanNeeded requests, Tasks,
+Project Records, and close-out state. It does not become a second source of
+Project or Task truth. The Project owner remains the human decision-maker for
+initial dispatch, reassignment or cancellation, result acceptance, and final
+close-out.
 
-The completion confirmation binds a B-owned SHA-256 commitment. Its UTF-8 bytes are
-the LF-joined values `SCIFORGE-PROJECT-COMPLETION-V1`, `projectId`,
-`projectRecordId`, and the accepted summary body. A treats this digest as the opaque
-action value it approves and later consumes; B does not copy an A Server digest.
+## A/C/E Boundaries
+
+- A owns Cloud Project, Task/execution, ResourceRef, HumanNeeded,
+  confirmation, receipt, and ProjectRecord truth.
+- C owns Principal/credential, Device and Agent identity, Cloud transport,
+  Inbox delivery, and the public `collaboration.bc-node` service used by B.
+- E owns Content Space materialization and file transfer. B uses E only through
+  its public port and keeps provider tokens, local handles, paths, and file
+  bodies out of A.
+
+Real-cloud verification has completed one uninterrupted formal path from a
+natural-language Project goal through Coordinator planning, HumanNeeded Owner
+approval, confirmed Task creation, an independent Linux Worker, AgentRuntime,
+StructuredTaskResult, Owner result and summary acceptance, and confirmed
+Project completion. The real E provider was not exercised by that no-file Task:
+B currently validates its E public port composition with a mock implementation.
+Automated tests cover the complete state machine, durable replay,
+stale-execution fencing, cancellation, and recovery boundaries.
+
+## Verification Snapshot
+
+- B package tests: 53 passed.
+- C package tests: 47 passed.
+- Generated domain composition freshness check: passed.
+- Capability governance check: passed.
+
+See `docs/bc-final-design-and-delivery-status.zh-CN.md` for the complete design,
+verified scope, and remaining integration work.

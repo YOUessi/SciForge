@@ -8,7 +8,8 @@ import {
   TEST_IDS,
   TEST_LATER_TIMESTAMP,
   TEST_TIMESTAMP,
-  humanNeededFixture
+  humanNeededFixture,
+  projectCoordinationViewFixture
 } from '@sciforge/collaboration-contracts/testing'
 import type { CollaborationBCNodePort } from '@sciforge/domain-collaboration/bc-node-port'
 import type { Coordinator } from './coordinator.js'
@@ -19,6 +20,85 @@ import type { FileWorkerJournal } from './journal.js'
 import { BCRuntime } from './runtime.js'
 import { taskFixture } from './test-fixtures.js'
 import type { WorkerRunner } from './worker-runner.js'
+
+test('B workspace keeps the authoritative Project visible when its capability directory is unavailable', async () => {
+  const runtime = new BCRuntime({
+    node: {
+      register: () => () => undefined,
+      current: async () => ({
+        userId: TEST_IDS.userId, agentId: TEST_IDS.agentId, connected: true
+      }),
+      execute: async () => { throw new Error('unused') },
+      executeAsOwner: async () => { throw new Error('unused') },
+      wake: () => undefined
+    },
+    journal: {
+      entries: async () => []
+    } as unknown as FileWorkerJournal,
+    coordinatorPlans: {
+      list: async () => []
+    } as unknown as FileCoordinatorPlanStore,
+    coordinator: {
+      coordinationView: async () => projectCoordinationViewFixture,
+      capabilityDirectory: async () => {
+        throw new Error('Capability directory is available only for an active Project.')
+      }
+    } as unknown as Coordinator,
+    workerRunner: {} as WorkerRunner,
+    plannerFor: () => { throw new Error('unused') }
+  })
+
+  const workspace = await runtime.workspace(projectCoordinationViewFixture.projectId)
+
+  assert.equal(workspace.projects.length, 1)
+  assert.equal(workspace.projects[0]?.view.projectId, projectCoordinationViewFixture.projectId)
+  assert.equal(workspace.projects[0]?.capabilities, undefined)
+  assert.equal(
+    workspace.projects[0]?.capabilityError,
+    'Capability directory is available only for an active Project.'
+  )
+  assert.deepEqual(workspace.unavailableProjects, [])
+})
+
+test('B workspace does not request the live capability directory for a completed Project', async () => {
+  let capabilityReads = 0
+  const completedView = {
+    ...projectCoordinationViewFixture,
+    project: {
+      ...projectCoordinationViewFixture.project,
+      status: 'completed' as const
+    }
+  }
+  const runtime = new BCRuntime({
+    node: {
+      register: () => () => undefined,
+      current: async () => ({
+        userId: TEST_IDS.userId, agentId: TEST_IDS.agentId, connected: true
+      }),
+      execute: async () => { throw new Error('unused') },
+      executeAsOwner: async () => { throw new Error('unused') },
+      wake: () => undefined
+    },
+    journal: { entries: async () => [] } as unknown as FileWorkerJournal,
+    coordinatorPlans: { list: async () => [] } as unknown as FileCoordinatorPlanStore,
+    coordinator: {
+      coordinationView: async () => completedView,
+      capabilityDirectory: async () => {
+        capabilityReads += 1
+        throw new Error('must not be called')
+      }
+    } as unknown as Coordinator,
+    workerRunner: {} as WorkerRunner,
+    plannerFor: () => { throw new Error('unused') }
+  })
+
+  const workspace = await runtime.workspace(completedView.projectId)
+
+  assert.equal(capabilityReads, 0)
+  assert.equal(workspace.projects[0]?.view.project.status, 'completed')
+  assert.equal(workspace.projects[0]?.capabilities, undefined)
+  assert.equal(workspace.projects[0]?.capabilityError, undefined)
+})
 
 test('B durably queues a Task offer before C may ACK it', async () => {
   let handler: Parameters<CollaborationBCNodePort['register']>[0] | undefined
@@ -36,6 +116,7 @@ test('B durably queues a Task offer before C may ACK it', async () => {
         userId: 'usr_123456789012', agentId: 'agt_123456789012', connected: true
       }),
       execute: async () => { throw new Error('unused') },
+      executeAsOwner: async () => { throw new Error('unused') },
       wake: () => { woke += 1 }
     },
     journal: {
@@ -91,6 +172,7 @@ test('B retries a durably queued Worker terminal write without requiring a new I
         userId: TEST_IDS.userId, agentId: TEST_IDS.agentId, connected: true
       }),
       execute: async () => { throw new Error('unused') },
+      executeAsOwner: async () => { throw new Error('unused') },
       wake: () => undefined
     },
     journal: {
@@ -136,6 +218,7 @@ test('B never retries a Worker write after its execution fence becomes stale', a
         userId: TEST_IDS.userId, agentId: TEST_IDS.agentId, connected: true
       }),
       execute: async () => { throw new Error('unused') },
+      executeAsOwner: async () => { throw new Error('unused') },
       wake: () => undefined
     },
     journal: {
@@ -200,6 +283,7 @@ test('B durably drives Project Plan through A confirmation to one idempotent Tas
         userId: TEST_IDS.userId, agentId: TEST_IDS.agentId, connected: true
       }),
       execute: async () => { throw new Error('unused') },
+      executeAsOwner: async () => { throw new Error('unused') },
       wake: () => undefined
     },
     journal: { entries: async () => [] } as unknown as FileWorkerJournal,
@@ -312,6 +396,7 @@ test('B replaces an A-cancelled confirmation on recovery with a new durable atte
         userId: TEST_IDS.userId, agentId: TEST_IDS.agentId, connected: true
       }),
       execute: async () => { throw new Error('unused') },
+      executeAsOwner: async () => { throw new Error('unused') },
       wake: () => undefined
     },
     journal: { entries: async () => [] } as unknown as FileWorkerJournal,
@@ -368,7 +453,7 @@ test('B replaces an A-cancelled confirmation on recovery with a new durable atte
   await runtime.dispose()
 })
 
-test('B keeps a submitted summary unacked while it awaits formal Owner review', async () => {
+test('B ACKs a submitted record after persisting that formal Owner review is required', async () => {
   let handler: Parameters<CollaborationBCNodePort['register']>[0] | undefined
   let reviewed: Parameters<Coordinator['reviewProjectRecord']>[0] | undefined
   let planCalls = 0
@@ -377,6 +462,7 @@ test('B keeps a submitted summary unacked while it awaits formal Owner review', 
       register: (candidate) => { handler = candidate; return () => { handler = undefined } },
       current: async () => ({ userId: TEST_IDS.userId, agentId: TEST_IDS.agentId, connected: true }),
       execute: async () => { throw new Error('unused') },
+      executeAsOwner: async () => { throw new Error('unused') },
       wake: () => undefined
     },
     journal: { entries: async () => [] } as unknown as FileWorkerJournal,
@@ -396,9 +482,7 @@ test('B keeps a submitted summary unacked while it awaits formal Owner review', 
 
   await runtime.activate()
   assert.ok(handler)
-  assert.deepEqual(await handler(projectRecordSubmitted(), new AbortController().signal), {
-    status: 'retry', safeCode: 'owner_summary_review_required'
-  })
+  assert.deepEqual(await handler(projectRecordSubmitted(), new AbortController().signal), { status: 'completed' })
   assert.equal(reviewed?.projectId, TEST_IDS.projectId)
   assert.equal(reviewed?.projectRecordId, TEST_IDS.projectRecordId)
   assert.equal(reviewed?.sourceInboxMessageId, 'ibx_Inbox0000003')
@@ -408,12 +492,13 @@ test('B keeps a submitted summary unacked while it awaits formal Owner review', 
 
 test('B consumes a completion answer through project.transition when it is not a Task proposal answer', async () => {
   let handler: Parameters<CollaborationBCNodePort['register']>[0] | undefined
-  let completion: Parameters<Coordinator['completeProjectFromAnswer']>[0] | undefined
+  let completion: Parameters<Coordinator['consumeConfirmedActionAnswer']>[0] | undefined
   const runtime = new BCRuntime({
     node: {
       register: (candidate) => { handler = candidate; return () => { handler = undefined } },
       current: async () => ({ userId: TEST_IDS.userId, agentId: TEST_IDS.agentId, connected: true }),
       execute: async () => { throw new Error('unused') },
+      executeAsOwner: async () => { throw new Error('unused') },
       wake: () => undefined
     },
     journal: { entries: async () => [] } as unknown as FileWorkerJournal,
@@ -423,8 +508,8 @@ test('B consumes a completion answer through project.transition when it is not a
     } as unknown as FileCoordinatorPlanStore,
     coordinator: {
       recoverPendingWrites: async () => 0,
-      completeProjectFromAnswer: async (
-        input: Parameters<Coordinator['completeProjectFromAnswer']>[0]
+      consumeConfirmedActionAnswer: async (
+        input: Parameters<Coordinator['consumeConfirmedActionAnswer']>[0]
       ) => { completion = input; return { matched: true } }
     } as unknown as Coordinator,
     workerRunner: { recoverPendingWrites: async () => 0 } as unknown as WorkerRunner,

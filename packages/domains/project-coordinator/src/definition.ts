@@ -19,6 +19,26 @@ export const PROJECT_COORDINATOR_RUNTIME_LIFECYCLE_CONTRIBUTION = contributionFo
   'main',
   'main.runtime-lifecycle'
 )
+export const PROJECT_COORDINATOR_RIGHT_PANEL_CONTRIBUTION = contributionFor(
+  'renderer',
+  'renderer.workbench-right-panel'
+)
+export const PROJECT_COORDINATOR_RIGHT_PANEL_CONTRACT =
+  domainPackageDefinition.contributionContracts[PROJECT_COORDINATOR_RIGHT_PANEL_CONTRIBUTION.id]!
+export const PROJECT_COORDINATOR_OPEN_COMMAND_CONTRIBUTION = contributionFor(
+  'renderer',
+  'renderer.command'
+)
+export const PROJECT_COORDINATOR_TOOLBAR_ACTION_CONTRIBUTION = contributionFor(
+  'renderer',
+  'renderer.workbench-toolbar-action'
+)
+export const PROJECT_COORDINATOR_TOOLBAR_ACTION_CONTRACT =
+  domainPackageDefinition.contributionContracts[PROJECT_COORDINATOR_TOOLBAR_ACTION_CONTRIBUTION.id]!
+export const PROJECT_COORDINATOR_I18N_CONTRIBUTION = contributionFor(
+  'renderer',
+  'renderer.i18n-resource'
+)
 
 function contributionFor(process: DomainPackageProcess, kind: string) {
   const contribution = domainPackageDefinition.entrypoints

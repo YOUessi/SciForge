@@ -53,6 +53,7 @@ test('C and B complete a fenced A/E Worker execution through the durable product
       connected: true
     }),
     execute: (request) => fakeA.execute(request),
+    executeAsOwner: async () => { throw new Error('unused') },
     wake: () => { wakeCount += 1 },
     registrationChanged: (enabled) => { registered = enabled }
   })

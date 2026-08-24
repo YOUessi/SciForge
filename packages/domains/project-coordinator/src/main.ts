@@ -16,8 +16,20 @@ import {
   PROJECT_COORDINATOR_CAPABILITY_IDS,
   coordinatorTaskRetryInputSchema,
   coordinatorTaskRetryOutputSchema,
+  projectCoordinatorHumanAnswerInputSchema,
+  projectCoordinatorHumanAnswerOutputSchema,
+  projectCoordinatorProjectCreateInputSchema,
+  projectCoordinatorProjectCreateOutputSchema,
+  projectCoordinatorProjectResumeInputSchema,
+  projectCoordinatorProjectResumeOutputSchema,
+  projectCoordinatorRecordReviewInputSchema,
+  projectCoordinatorRecordReviewOutputSchema,
   projectCoordinatorStatusReadInputSchema,
   projectCoordinatorStatusSchema,
+  projectCoordinatorTaskInterventionInputSchema,
+  projectCoordinatorTaskInterventionOutputSchema,
+  projectCoordinatorWorkspaceReadInputSchema,
+  projectCoordinatorWorkspaceSchema,
   workerManualRecoveryFailInputSchema,
   workerManualRecoveryFailOutputSchema
 } from './contract.js'
@@ -63,7 +75,10 @@ export type ProjectCoordinatorCapabilityOptions = Readonly<{
   outputSchema: z.ZodType
   handler: (
     input: unknown,
-    context: Readonly<{ assertPrincipalCurrent(): void }>
+    context: Readonly<{
+      invocationId?: string
+      assertPrincipalCurrent(): void
+    }>
   ) => Promise<Readonly<{ output: unknown }>>
 }>
 
@@ -158,7 +173,17 @@ export function createDomainMainEntry<CapabilityDefinition = unknown>(
 
 export function createProjectCoordinatorCapabilityFactory<CapabilityDefinition>(options: Readonly<{
   defineCapability(options: ProjectCoordinatorCapabilityOptions): CapabilityDefinition
-  getRuntime(): Pick<BCRuntime, 'status' | 'failManualRecovery' | 'retryFailedTask'>
+  getRuntime(): Pick<BCRuntime,
+    | 'status'
+    | 'workspace'
+    | 'createProject'
+    | 'answerHumanRequest'
+    | 'reviewProjectRecord'
+    | 'resumeProject'
+    | 'requestTaskIntervention'
+    | 'failManualRecovery'
+    | 'retryFailedTask'
+  >
 }>): ProjectCoordinatorCapabilityFactory<CapabilityDefinition> {
   return Object.freeze({
     moduleId: PROJECT_COORDINATOR_DOMAIN_MODULE_ID,
@@ -183,6 +208,154 @@ export function createProjectCoordinatorCapabilityFactory<CapabilityDefinition>(
         inputSchema: projectCoordinatorStatusReadInputSchema,
         outputSchema: projectCoordinatorStatusSchema,
         handler: async () => ({ output: await options.getRuntime().status() })
+      }),
+      options.defineCapability({
+        id: PROJECT_COORDINATOR_CAPABILITY_IDS.workspaceRead,
+        version: '1.0.0',
+        title: 'Read Project Coordinator workspace',
+        description: 'Reads authoritative Project, Task, member, Worker capability, approval, and ProjectRecord views together with B plans.',
+        audiences: ['ui', 'agent', 'system'],
+        scope: 'global',
+        effect: 'read',
+        approval: 'none',
+        concurrency: { revision: 'none', idempotency: 'none' },
+        tags: ['project', 'coordinator', 'workflow'],
+        inputSchema: projectCoordinatorWorkspaceReadInputSchema,
+        outputSchema: projectCoordinatorWorkspaceSchema,
+        handler: async (rawInput) => {
+          const input = projectCoordinatorWorkspaceReadInputSchema.parse(rawInput)
+          return { output: await options.getRuntime().workspace(input.projectId) }
+        }
+      }),
+      options.defineCapability({
+        id: PROJECT_COORDINATOR_CAPABILITY_IDS.projectCreate,
+        version: '1.0.0',
+        title: 'Plan and start a collaborative Project',
+        description: 'Use when the user asks SciForge to break down, plan, coordinate, or start a project from a natural-language goal. Creates the A-authoritative Project for the current Owner and local Coordinator; B then produces the Project Plan, Worker recommendations, and confirmation requests.',
+        audiences: ['agent'],
+        scope: 'global',
+        effect: 'external-write',
+        approval: 'confirmation',
+        concurrency: { revision: 'none', idempotency: 'required' },
+        tags: ['project', 'coordinator', 'owner'],
+        inputSchema: projectCoordinatorProjectCreateInputSchema,
+        outputSchema: projectCoordinatorProjectCreateOutputSchema,
+        handler: async (rawInput, context) => {
+          const input = projectCoordinatorProjectCreateInputSchema.parse(rawInput)
+          context.assertPrincipalCurrent()
+          return {
+            output: {
+              project: await options.getRuntime().createProject(
+                input,
+                requiredInvocationId(context.invocationId)
+              )
+            }
+          }
+        }
+      }),
+      options.defineCapability({
+        id: PROJECT_COORDINATOR_CAPABILITY_IDS.humanAnswer,
+        version: '1.0.0',
+        title: 'Answer a Coordinator decision request',
+        description: 'Uses the current Owner identity to approve or reject one A HumanNeeded request.',
+        audiences: ['ui'],
+        scope: 'global',
+        effect: 'external-write',
+        approval: 'confirmation',
+        concurrency: { revision: 'none', idempotency: 'required' },
+        tags: ['project', 'coordinator', 'approval'],
+        inputSchema: projectCoordinatorHumanAnswerInputSchema,
+        outputSchema: projectCoordinatorHumanAnswerOutputSchema,
+        handler: async (rawInput, context) => {
+          const input = projectCoordinatorHumanAnswerInputSchema.parse(rawInput)
+          context.assertPrincipalCurrent()
+          return {
+            output: {
+              answer: await options.getRuntime().answerHumanRequest(
+                input,
+                requiredInvocationId(context.invocationId)
+              )
+            }
+          }
+        }
+      }),
+      options.defineCapability({
+        id: PROJECT_COORDINATOR_CAPABILITY_IDS.projectRecordReview,
+        version: '1.0.0',
+        title: 'Review a Project Record',
+        description: 'Uses the current Owner identity to accept or reject a Task result or final summary.',
+        audiences: ['ui'],
+        scope: 'global',
+        effect: 'external-write',
+        approval: 'confirmation',
+        concurrency: { revision: 'none', idempotency: 'required' },
+        tags: ['project', 'coordinator', 'record'],
+        inputSchema: projectCoordinatorRecordReviewInputSchema,
+        outputSchema: projectCoordinatorRecordReviewOutputSchema,
+        handler: async (rawInput, context) => {
+          const input = projectCoordinatorRecordReviewInputSchema.parse(rawInput)
+          context.assertPrincipalCurrent()
+          return {
+            output: {
+              record: await options.getRuntime().reviewProjectRecord(
+                input,
+                requiredInvocationId(context.invocationId)
+              )
+            }
+          }
+        }
+      }),
+      options.defineCapability({
+        id: PROJECT_COORDINATOR_CAPABILITY_IDS.projectResume,
+        version: '1.0.0',
+        title: 'Resume a paused Project',
+        description: 'Uses the current Owner identity to resume an A-authoritative Project.',
+        audiences: ['ui'],
+        scope: 'global',
+        effect: 'external-write',
+        approval: 'confirmation',
+        concurrency: { revision: 'none', idempotency: 'required' },
+        tags: ['project', 'coordinator', 'owner'],
+        inputSchema: projectCoordinatorProjectResumeInputSchema,
+        outputSchema: projectCoordinatorProjectResumeOutputSchema,
+        handler: async (rawInput, context) => {
+          const input = projectCoordinatorProjectResumeInputSchema.parse(rawInput)
+          context.assertPrincipalCurrent()
+          return {
+            output: {
+              project: await options.getRuntime().resumeProject(
+                input,
+                requiredInvocationId(context.invocationId)
+              )
+            }
+          }
+        }
+      }),
+      options.defineCapability({
+        id: PROJECT_COORDINATOR_CAPABILITY_IDS.taskInterventionRequest,
+        version: '1.0.0',
+        title: 'Request a Task intervention',
+        description: 'Creates a formal Owner confirmation request before retrying, reassigning, or cancelling a Task.',
+        audiences: ['ui'],
+        scope: 'global',
+        effect: 'external-write',
+        approval: 'confirmation',
+        concurrency: { revision: 'none', idempotency: 'required' },
+        tags: ['project', 'coordinator', 'task', 'approval'],
+        inputSchema: projectCoordinatorTaskInterventionInputSchema,
+        outputSchema: projectCoordinatorTaskInterventionOutputSchema,
+        handler: async (rawInput, context) => {
+          const input = projectCoordinatorTaskInterventionInputSchema.parse(rawInput)
+          context.assertPrincipalCurrent()
+          return {
+            output: {
+              request: await options.getRuntime().requestTaskIntervention(
+                input,
+                requiredInvocationId(context.invocationId)
+              )
+            }
+          }
+        }
       }),
       options.defineCapability({
         id: PROJECT_COORDINATOR_CAPABILITY_IDS.failManualRecovery,
@@ -242,6 +415,13 @@ export function createProjectCoordinatorCapabilityFactory<CapabilityDefinition>(
       })
     ]
   })
+}
+
+function requiredInvocationId(invocationId: string | undefined): string {
+  if (!invocationId) {
+    throw new Error('The Host must provide an invocationId for an external Project write.')
+  }
+  return invocationId
 }
 
 function hostAgentRuntime(agentExecution: DomainMainAgentExecutionHost): AgentRuntimePort {

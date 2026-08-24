@@ -6,7 +6,7 @@ import {
 } from '@sciforge/collaboration-contracts'
 
 export const COLLABORATION_BC_NODE_SERVICE_ID = 'collaboration.bc-node' as const
-export const COLLABORATION_BC_NODE_CONTRACT_VERSION = '1.0.0' as const
+export const COLLABORATION_BC_NODE_CONTRACT_VERSION = '1.1.0' as const
 
 type BCCloudRequestType =
   | 'project.coordination_view.get'
@@ -20,6 +20,11 @@ type BCCloudRequestType =
   | 'resource.get'
   | 'human.needed.create'
   | 'project_record.submit'
+  | 'project.transition'
+
+type BCOwnerCloudRequestType =
+  | 'project.create'
+  | 'human.answer'
   | 'project_record.accept'
   | 'project.transition'
 
@@ -35,11 +40,18 @@ const BC_CLOUD_REQUEST_TYPES = new Set<BCCloudRequestType>([
   'resource.get',
   'human.needed.create',
   'project_record.submit',
+  'project.transition'
+])
+
+const BC_OWNER_CLOUD_REQUEST_TYPES = new Set<BCOwnerCloudRequestType>([
+  'project.create',
+  'human.answer',
   'project_record.accept',
   'project.transition'
 ])
 
 export type CollaborationBCCloudRequest = Extract<RestRequest, { type: BCCloudRequestType }>
+export type CollaborationBCOwnerCloudRequest = Extract<RestRequest, { type: BCOwnerCloudRequestType }>
 
 export type CollaborationNodePrincipal = Readonly<{
   userId: string
@@ -60,12 +72,14 @@ export interface CollaborationBCNodePort {
   register(handler: BCInboxHandler): () => void
   current(): Promise<CollaborationNodePrincipal>
   execute(request: CollaborationBCCloudRequest): Promise<RestResponse>
+  executeAsOwner(request: CollaborationBCOwnerCloudRequest): Promise<RestResponse>
   wake(): void
 }
 
 export type CollaborationBCNodePortOptions = Readonly<{
   current(): Promise<CollaborationNodePrincipal>
   execute(request: CollaborationBCCloudRequest): Promise<RestResponse>
+  executeAsOwner(request: CollaborationBCOwnerCloudRequest): Promise<RestResponse>
   wake(): void
   registrationChanged(enabled: boolean): void
 }>
@@ -100,6 +114,16 @@ export class CollaborationBCNodePortImpl implements CollaborationBCNodePort {
     }
     return deepFreeze(structuredClone(await this.options.execute(
       parsed as CollaborationBCCloudRequest
+    )))
+  }
+
+  async executeAsOwner(request: CollaborationBCOwnerCloudRequest): Promise<RestResponse> {
+    const parsed = restRequestSchema.parse(request)
+    if (!BC_OWNER_CLOUD_REQUEST_TYPES.has(parsed.type as BCOwnerCloudRequestType)) {
+      throw new Error(`C rejected unauthorized B Owner command: ${parsed.type}.`)
+    }
+    return deepFreeze(structuredClone(await this.options.executeAsOwner(
+      parsed as CollaborationBCOwnerCloudRequest
     )))
   }
 

@@ -153,6 +153,7 @@ export function createDomainMainEntry<CapabilityDefinition = unknown>(
   const bcPort = new CollaborationBCNodePortImpl({
     current: () => requireRuntime().collaborationIdentity(),
     execute: (request) => requireRuntime().executeARequest(request),
+    executeAsOwner: (request) => requireRuntime().executeAOwnerRequest(request),
     wake: () => {
       if (owned && !owned.disposed) owned.runtime.wakeBC()
       else wakeRequested = true

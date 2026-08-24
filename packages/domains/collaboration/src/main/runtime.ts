@@ -61,6 +61,7 @@ import {
 } from './store.js'
 import type {
   CollaborationBCCloudRequest,
+  CollaborationBCOwnerCloudRequest,
   CollaborationBCNodePortImpl
 } from './bc-node-port.js'
 
@@ -72,7 +73,7 @@ export type CollaborationRuntimeOptions = Readonly<{
   createCloudClient?: (baseUrl: string) => CollaborationCloudClient
   sanitizeText?: (value: string) => string
   now?: () => Date
-  bcPort?: Pick<CollaborationBCNodePortImpl, 'current' | 'execute' | 'wake' | 'handle'>
+  bcPort?: Pick<CollaborationBCNodePortImpl, 'current' | 'execute' | 'executeAsOwner' | 'wake' | 'handle'>
   bcCapabilitiesEnabled?: boolean
 }>
 
@@ -411,6 +412,10 @@ export class CollaborationRuntime {
 
   executeARequest(request: CollaborationBCCloudRequest): Promise<RestResponse> {
     return this.requireConnection().executeAsDevice(restRequestSchema.parse(request) as RestRequest)
+  }
+
+  executeAOwnerRequest(request: CollaborationBCOwnerCloudRequest): Promise<RestResponse> {
+    return this.requireConnection().executeAsUser(restRequestSchema.parse(request) as RestRequest)
   }
 
   setBCCapabilities(enabled: boolean): Promise<void> {

@@ -32,16 +32,6 @@ test('Coordinator reviews a Task result and completes a Project only through Own
       if (request.type === 'project.capability_directory.get') {
         return entity(request.requestId, projectCapabilityDirectoryFixture)
       }
-      if (request.type === 'project_record.accept') {
-        const record = view.records.find((candidate) => candidate.projectRecordId === request.projectRecordId)!
-        record.status = request.decision
-        record.revision += 1
-        if (request.decision === 'accepted') {
-          record.acceptedByAgentId = TEST_IDS.agentId
-          record.acceptedAt = TEST_LATER_TIMESTAMP
-        }
-        return entity(request.requestId, record)
-      }
       if (request.type === 'project_record.submit') {
         const summary = {
           ...projectRecordFixture,
@@ -103,15 +93,29 @@ test('Coordinator reviews a Task result and completes a Project only through Own
     sourceInboxMessageId: TEST_IDS.inboxMessageId,
     expiresAt: TEST_LATER_TIMESTAMP
   })
-  assert.equal(resultOutcome.record.kind, 'summary')
+  assert.equal(resultOutcome.record.kind, 'task_result')
+  assert.equal(resultOutcome.awaitingOwnerReview, true)
+  assert.deepEqual(requests.filter(isWrite).map((request) => request.type), [])
+
+  const result = view.records.find((record) => record.projectRecordId === TEST_IDS.projectRecordId)!
+  result.status = 'accepted'
+  result.revision = 2
+  result.acceptedByUserId = view.project.ownerUserId
+  result.acceptedAt = TEST_LATER_TIMESTAMP
+  const summaryOutcome = await coordinator.reviewProjectRecord({
+    projectId: view.projectId,
+    projectRecordId: TEST_IDS.projectRecordId,
+    sourceInboxMessageId: TEST_IDS.inboxMessageId,
+    expiresAt: TEST_LATER_TIMESTAMP
+  })
+  assert.equal(summaryOutcome.record.kind, 'summary')
   assert.deepEqual(requests.filter(isWrite).map((request) => request.type), [
-    'project_record.accept',
     'project_record.submit'
   ])
 
   const completionOutcome = await coordinator.reviewProjectRecord({
     projectId: view.projectId,
-    projectRecordId: resultOutcome.record.projectRecordId,
+    projectRecordId: summaryOutcome.record.projectRecordId,
     sourceInboxMessageId: 'ibx_Inbox0000002',
     expiresAt: TEST_LATER_TIMESTAMP
   })
@@ -119,18 +123,17 @@ test('Coordinator reviews a Task result and completes a Project only through Own
   assert.equal(completionOutcome.awaitingOwnerReview, true)
   assert.equal(completionOutcome.completionRequest, undefined)
   assert.deepEqual(requests.filter(isWrite).map((request) => request.type), [
-    'project_record.accept',
     'project_record.submit'
   ])
 
-  const summary = view.records.find((record) => record.projectRecordId === resultOutcome.record.projectRecordId)!
+  const summary = view.records.find((record) => record.projectRecordId === summaryOutcome.record.projectRecordId)!
   summary.status = 'accepted'
   summary.revision = 2
   summary.acceptedByUserId = view.project.ownerUserId
   summary.acceptedAt = TEST_LATER_TIMESTAMP
   const acceptedOutcome = await coordinator.reviewProjectRecord({
     projectId: view.projectId,
-    projectRecordId: resultOutcome.record.projectRecordId,
+    projectRecordId: summaryOutcome.record.projectRecordId,
     sourceInboxMessageId: 'ibx_Inbox0000002',
     expiresAt: TEST_LATER_TIMESTAMP
   })
@@ -138,7 +141,6 @@ test('Coordinator reviews a Task result and completes a Project only through Own
   assert.equal(acceptedOutcome.awaitingOwnerReview, undefined)
   assert.equal(acceptedOutcome.completionRequest?.confirmableAction?.kind, 'project.complete')
   assert.deepEqual(requests.filter(isWrite).map((request) => request.type), [
-    'project_record.accept',
     'project_record.submit',
     'human.needed.create'
   ])
@@ -146,7 +148,7 @@ test('Coordinator reviews a Task result and completes a Project only through Own
   const humanRequest = view.humanRequests[0]!
   humanRequest.status = 'answered'
   humanRequest.revision = 2
-  const completed = await coordinator.completeProjectFromAnswer({
+  const completed = await coordinator.consumeConfirmedActionAnswer({
     projectId: view.projectId,
     humanRequestId: humanRequest.humanRequestId,
     requestRevision: 1,

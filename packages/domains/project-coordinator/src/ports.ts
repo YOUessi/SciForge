@@ -17,7 +17,6 @@ export type CloudRequestType =
   | 'resource.get'
   | 'human.needed.create'
   | 'project_record.submit'
-  | 'project_record.accept'
   | 'project.transition'
 
 type BTaskTransitionRequest = Omit<

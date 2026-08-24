@@ -1,6 +1,6 @@
 {
   "name": "@sciforge/domain-project-coordinator",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "license": "MIT",
   "type": "module",
   "private": false,
@@ -12,6 +12,7 @@
     "./coordinator-planner": "./src/coordinator-planner.ts",
     "./definition": "./src/definition.ts",
     "./main": "./src/main.ts",
+    "./renderer": "./src/renderer/index.tsx",
     "./ports": "./src/ports.ts",
     "./worker-runner": "./src/worker-runner.ts"
   },
@@ -28,12 +29,19 @@
   },
   "dependencies": {
     "@sciforge/collaboration-contracts": "0.2.0",
-    "@sciforge/domain-collaboration": "1.0.0",
+    "@sciforge/domain-collaboration": "1.1.0",
     "@sciforge/domain-sdk": "^0.2.1",
+    "lucide-react": "^0.544.0",
+    "react": "^19.0.0",
+    "react-i18next": "^15.7.4",
     "zod": "^4.4.3"
   },
   "devDependencies": {
     "@types/node": "^22.0.0",
+    "@types/react": "^19.0.10",
+    "@types/react-dom": "^19.0.0",
+    "happy-dom": "^20.11.2",
+    "react-dom": "^19.0.0",
     "tsx": "^4.22.4",
     "typescript": "^5.8.2"
   }

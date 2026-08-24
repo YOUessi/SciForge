@@ -79,7 +79,6 @@ export class Coordinator {
         request.type !== 'task.retry' &&
         request.type !== 'human.needed.create' &&
         request.type !== 'project_record.submit' &&
-        request.type !== 'project_record.accept' &&
         request.type !== 'project.transition'
       ) continue
       await this.outbox.replay(entry.idempotencyKey, {})
@@ -92,18 +91,23 @@ export class Coordinator {
     view: ProjectCoordinationView
     capabilities: ProjectCapabilityDirectory
   }>> {
-    const [viewResponse, capabilityResponse] = await Promise.all([
-      execute(this.cloud, {
-        protocolVersion: '1.0', requestId: requestId(), type: 'project.coordination_view.get', projectId
-      }),
-      execute(this.cloud, {
-        protocolVersion: '1.0', requestId: requestId(), type: 'project.capability_directory.get', projectId
-      })
+    const [view, capabilities] = await Promise.all([
+      this.coordinationView(projectId),
+      this.capabilityDirectory(projectId)
     ])
-    return {
-      view: expectCoordinationView(viewResponse),
-      capabilities: expectCapabilityDirectory(capabilityResponse)
-    }
+    return { view, capabilities }
+  }
+
+  async coordinationView(projectId: string): Promise<ProjectCoordinationView> {
+    return expectCoordinationView(await execute(this.cloud, {
+      protocolVersion: '1.0', requestId: requestId(), type: 'project.coordination_view.get', projectId
+    }))
+  }
+
+  async capabilityDirectory(projectId: string): Promise<ProjectCapabilityDirectory> {
+    return expectCapabilityDirectory(await execute(this.cloud, {
+      protocolVersion: '1.0', requestId: requestId(), type: 'project.capability_directory.get', projectId
+    }))
   }
 
   async requestTaskProposalConfirmation(input: Readonly<{
@@ -242,6 +246,110 @@ export class Coordinator {
     return this.retryTask(task, task.assigneeAgentId)
   }
 
+  async requestTaskIntervention(input: Readonly<{
+    operationId: string
+    projectId: string
+    taskId: string
+    executionId: string
+    action: 'retry' | 'reassign' | 'cancel'
+    assigneeAgentId?: string
+    expiresAt: string
+  }>): Promise<HumanNeeded> {
+    const actor = await this.principal.current()
+    const { view, capabilities } = await this.context(input.projectId)
+    assertCoordinator(view, actor.agentId)
+    const task = view.tasks.find((candidate) => candidate.taskId === input.taskId)
+    if (!task || task.executionId !== input.executionId) {
+      throw new Error('Task intervention execution fence is stale.')
+    }
+    const targetAgentId = input.action === 'reassign'
+      ? input.assigneeAgentId
+      : task.assigneeAgentId
+    if (input.action !== 'cancel') {
+      if (task.status !== 'failed' && task.status !== 'rejected') {
+        throw new Error('Only a failed or rejected Task may be retried or reassigned.')
+      }
+      if (!targetAgentId) throw new Error('Task reassignment requires a target Worker Agent.')
+      assertEligible({
+        title: task.title,
+        objective: task.objective,
+        completionCriteria: task.completionCriteria,
+        dependencyTaskIds: task.dependencyTaskIds,
+        requiredCapabilities: task.requiredCapabilities,
+        resourceRefIds: task.resourceRefIds,
+        assigneeAgentId: targetAgentId
+      }, capabilities, view)
+    } else if (task.status === 'succeeded' || task.status === 'cancelled') {
+      throw new Error('A terminal Task cannot be cancelled.')
+    }
+    const action = input.action === 'cancel'
+      ? {
+          kind: 'task.cancel' as const,
+          projectId: input.projectId,
+          taskId: task.taskId,
+          executionId: task.executionId
+        }
+      : {
+          kind: 'task.retry_reassign' as const,
+          projectId: input.projectId,
+          taskId: task.taskId,
+          fromExecutionId: task.executionId,
+          assigneeAgentId: targetAgentId!
+        }
+    const existing = view.humanRequests.find((request) => (
+      request.sourceKind === 'coordinator' &&
+      request.requestedByAgentId === actor.agentId &&
+      request.status === 'pending' &&
+      JSON.stringify(request.confirmableAction) === JSON.stringify(action)
+    ))
+    if (existing) return existing
+    const cloudKey = operationKey(`task-intervention:${input.operationId}:${JSON.stringify(action)}`)
+    const response = await this.outbox.sendOnce(cloudKey, {}, () => ({
+      protocolVersion: '1.0',
+      requestId: operationRequestId(cloudKey),
+      idempotencyKey: cloudKey,
+      type: 'human.needed.create',
+      projectId: input.projectId,
+      sourceKind: 'coordinator',
+      targetUserId: view.project.ownerUserId,
+      requiredAssurance: 'verified',
+      expiresAt: input.expiresAt,
+      prompt: interventionPrompt(input.action, task, targetAgentId),
+      confirmableAction: action
+    }))
+    if (response.type !== 'rest.entity' || response.entity.type !== 'human_needed') {
+      throw new Error('A returned an unexpected Task intervention HumanNeeded response.')
+    }
+    return response.entity
+  }
+
+  async cancelTask(task: Task, confirmationId: string): Promise<Task> {
+    const cloudKey = operationKey(
+      `task-cancel:${task.taskId}:${task.executionId}:${confirmationId}`
+    )
+    const response = await this.outbox.sendOnce(cloudKey, {}, async () => {
+      const current = await loadTask(this.cloud, task.taskId)
+      if (current.executionId !== task.executionId) {
+        throw new Error('Task cancellation execution fence is stale.')
+      }
+      return {
+        protocolVersion: '1.0',
+        requestId: operationRequestId(cloudKey),
+        idempotencyKey: cloudKey,
+        type: 'task.transition',
+        taskId: current.taskId,
+        executionId: current.executionId,
+        expectedRevision: current.revision,
+        status: 'cancelled',
+        confirmationId
+      }
+    })
+    if (response.type !== 'rest.entity' || response.entity.type !== 'task') {
+      throw new Error('A returned an unexpected Task cancellation response.')
+    }
+    return response.entity
+  }
+
   async reviewProjectRecord(input: Readonly<{
     projectId: string
     projectRecordId: string
@@ -254,17 +362,15 @@ export class Coordinator {
     awaitingOwnerReview?: boolean
   }>> {
     const actor = await this.principal.current()
-    let { view } = await this.context(input.projectId)
+    const view = await this.coordinationView(input.projectId)
     assertCoordinator(view, actor.agentId)
     let record = requiredProjectRecord(view, input.projectRecordId)
 
     if (record.kind === 'task_result') {
       const accepted = validateTaskResultRecord(view, record)
-      if (record.status === 'proposed') {
-        record = await this.acceptProjectRecord(record, accepted ? 'accepted' : 'rejected')
-        ;({ view } = await this.context(input.projectId))
-      }
+      if (record.status === 'proposed') return { record, awaitingOwnerReview: true }
       if (record.status === 'rejected') return { record, needsPlan: true }
+      if (!accepted) return { record, needsPlan: true }
       if (record.status !== 'accepted' || !allTaskResultsAccepted(view)) return { record }
       if (view.project.status !== 'active') {
         throw new Error('Project finalization waits until the Project is active.')
@@ -322,7 +428,44 @@ export class Coordinator {
     return { record, completionRequest: response.entity }
   }
 
-  async completeProjectFromAnswer(input: Readonly<{
+  async recoverProjectFinalization(input: Readonly<{
+    projectId: string
+    sourceInboxMessageId: string
+    expiresAt: string
+  }>): Promise<Awaited<ReturnType<Coordinator['reviewProjectRecord']>> | undefined> {
+    const actor = await this.principal.current()
+    const view = await this.coordinationView(input.projectId)
+    assertCoordinator(view, actor.agentId)
+    if (view.project.status !== 'active' || !allTaskResultsAccepted(view)) return undefined
+
+    const expectedSummary = buildProjectFinalSummary(view)
+    const summary = view.records.find((record) => (
+      record.kind === 'summary' &&
+      record.authorAgentId === actor.agentId &&
+      record.body === expectedSummary &&
+      record.status !== 'rejected' &&
+      record.status !== 'superseded'
+    ))
+    if (summary) {
+      return this.reviewProjectRecord({
+        ...input,
+        projectRecordId: summary.projectRecordId
+      })
+    }
+
+    const acceptedResult = view.tasks
+      .map((task) => task.resultProjectRecordId)
+      .filter((projectRecordId): projectRecordId is string => projectRecordId !== null)
+      .map((projectRecordId) => view.records.find((record) => record.projectRecordId === projectRecordId))
+      .find((record) => record?.kind === 'task_result' && record.status === 'accepted')
+    if (!acceptedResult) return undefined
+    return this.reviewProjectRecord({
+      ...input,
+      projectRecordId: acceptedResult.projectRecordId
+    })
+  }
+
+  async consumeConfirmedActionAnswer(input: Readonly<{
     projectId: string
     humanRequestId: string
     requestRevision: number
@@ -332,21 +475,40 @@ export class Coordinator {
     matched: boolean
     needsPlan?: boolean
     project?: Project
+    task?: Task
   }>> {
     const actor = await this.principal.current()
     const { view } = await this.context(input.projectId)
     assertCoordinator(view, actor.agentId)
     const request = view.humanRequests.find((candidate) => candidate.humanRequestId === input.humanRequestId)
-    if (!request || request.confirmableAction?.kind !== 'project.complete') return { matched: false }
+    if (!request?.confirmableAction) return { matched: false }
     const action = request.confirmableAction
     if (request.requestedByAgentId !== actor.agentId || request.status !== 'answered' ||
         request.revision !== input.requestRevision + 1) {
-      throw new Error('Project completion answer does not match the authoritative HumanNeeded request.')
+      throw new Error('Confirmed action answer does not match the authoritative HumanNeeded request.')
     }
     if (input.decision === 'reject') return { matched: true, needsPlan: true }
     if (input.decision !== 'approve' || !input.confirmationId) {
-      throw new Error('Project completion requires an approved one-time confirmation.')
+      throw new Error('Confirmed action requires an approved one-time confirmation.')
     }
+    if (action.kind === 'task.retry_reassign') {
+      const task = view.tasks.find((candidate) => candidate.taskId === action.taskId)
+      if (!task || task.executionId !== action.fromExecutionId) {
+        throw new Error('Task retry/reassignment confirmation targets a stale execution.')
+      }
+      return {
+        matched: true,
+        task: await this.retryTask(task, action.assigneeAgentId, input.confirmationId)
+      }
+    }
+    if (action.kind === 'task.cancel') {
+      const task = view.tasks.find((candidate) => candidate.taskId === action.taskId)
+      if (!task || task.executionId !== action.executionId) {
+        throw new Error('Task cancellation confirmation targets a stale execution.')
+      }
+      return { matched: true, task: await this.cancelTask(task, input.confirmationId) }
+    }
+    if (action.kind !== 'project.complete') return { matched: false }
     if (view.project.status === 'completed') return { matched: true, project: view.project }
     if (view.project.status !== 'active') {
       throw new Error('Project completion waits until the Project is active.')
@@ -374,20 +536,6 @@ export class Coordinator {
     return { matched: true, project }
   }
 
-  private async acceptProjectRecord(
-    record: ProjectRecord,
-    decision: 'accepted' | 'rejected'
-  ): Promise<ProjectRecord> {
-    const cloudKey = operationKey(
-      `project-record-review:${record.projectRecordId}:${record.revision}:${decision}`
-    )
-    return expectProjectRecord(await this.outbox.sendOnce(cloudKey, {}, () => ({
-      protocolVersion: '1.0', requestId: operationRequestId(cloudKey), idempotencyKey: cloudKey,
-      type: 'project_record.accept', projectRecordId: record.projectRecordId,
-      expectedRevision: record.revision, decision
-    })))
-  }
-
   private async submitProjectSummary(
     view: ProjectCoordinationView,
     body: string,
@@ -405,6 +553,18 @@ export class Coordinator {
       kind: 'summary', body, resourceRefIds: []
     })))
   }
+}
+
+function interventionPrompt(
+  action: 'retry' | 'reassign' | 'cancel',
+  task: Task,
+  assigneeAgentId: string | undefined
+): string {
+  if (action === 'cancel') return `Cancel Task "${task.title}" (${task.taskId})?`
+  if (action === 'reassign') {
+    return `Retry Task "${task.title}" on Worker Agent ${assigneeAgentId}?`
+  }
+  return `Retry Task "${task.title}" on its current Worker Agent ${task.assigneeAgentId}?`
 }
 
 function requiredProjectRecord(view: ProjectCoordinationView, projectRecordId: string): ProjectRecord {

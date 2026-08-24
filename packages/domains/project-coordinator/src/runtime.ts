@@ -1,10 +1,21 @@
 import { setTimeout as delay } from 'node:timers/promises'
-import type { AgentInboxMessage, Task } from '@sciforge/collaboration-contracts'
+import type {
+  AgentInboxMessage,
+  HumanAnswer,
+  HumanNeeded,
+  Project,
+  ProjectCapabilityDirectory,
+  ProjectRecord,
+  RestResponse,
+  Task,
+  WorkerRequirement
+} from '@sciforge/collaboration-contracts'
 import type {
   BCInboxOutcome,
   CollaborationBCNodePort
 } from '@sciforge/domain-collaboration/bc-node-port'
 import { Coordinator } from './coordinator.js'
+import { operationKey, operationRequestId } from './cloud.js'
 import {
   AgentCoordinatorPlanner,
   NoCoordinatorActionError
@@ -15,11 +26,22 @@ import {
 } from './coordinator-plan-store.js'
 import { ExecutionFenceError } from './execution-fence.js'
 import { FileWorkerJournal, workerKey } from './journal.js'
+import {
+  projectCoordinatorWorkspaceSchema,
+  type ProjectCoordinatorHumanAnswer,
+  type ProjectCoordinatorProjectCreate,
+  type ProjectCoordinatorProjectResume,
+  type ProjectCoordinatorRecordReview,
+  type ProjectCoordinatorTaskIntervention,
+  type ProjectCoordinatorWorkspace
+} from './contract.js'
+import { validateTaskResultRecord } from './project-completion.js'
 import { ManualRecoveryRequiredError, WorkerRunner } from './worker-runner.js'
 
 export type BCRuntimeStatus = Readonly<{
   active: boolean
   connected: boolean
+  userId?: string
   agentId?: string
   runningWorkerExecutions: number
   pendingWorkerExecutions: number
@@ -88,6 +110,7 @@ export class BCRuntime {
       this.startWorker(entry.taskId, entry.executionId)
     }
     await this.resumeCoordinatorPlans()
+    await this.resumeProjectFinalization()
     this.coordinatorRecovery = this.runCoordinatorRecovery(controller.signal)
     this.options.node.wake()
   }
@@ -119,6 +142,7 @@ export class BCRuntime {
     return {
       active: this.unregister !== null,
       connected: principal?.connected ?? false,
+      ...(principal ? { userId: principal.userId } : {}),
       ...(principal ? { agentId: principal.agentId } : {}),
       runningWorkerExecutions: this.workers.size,
       pendingWorkerExecutions: workerEntries.filter((entry) => (
@@ -126,6 +150,144 @@ export class BCRuntime {
       )).length,
       pendingCoordinatorPlans: plans.filter((plan) => plan.state !== 'completed').length
     }
+  }
+
+  async workspace(projectId?: string): Promise<ProjectCoordinatorWorkspace> {
+    const [runtime, plans] = await Promise.all([
+      this.status(),
+      this.options.coordinatorPlans.list()
+    ])
+    const projectIds = [...new Set([
+      ...(projectId ? [projectId] : []),
+      ...plans.map((record) => record.plan.projectId)
+    ])]
+    const projects: ProjectCoordinatorWorkspace['projects'][number][] = []
+    const unavailableProjects: ProjectCoordinatorWorkspace['unavailableProjects'][number][] = []
+    for (const id of projectIds) {
+      try {
+        const view = await this.options.coordinator.coordinationView(id)
+        let capabilities: ProjectCapabilityDirectory | undefined
+        let capabilityError: string | undefined
+        if (view.project.status === 'active') {
+          try {
+            capabilities = await this.options.coordinator.capabilityDirectory(id)
+          } catch (error) {
+            capabilityError = safeError(error)
+          }
+        }
+        const projectPlans = plans.filter((record) => record.plan.projectId === id)
+        projects.push({
+          view,
+          ...(capabilities ? { capabilities } : {}),
+          ...(capabilityError ? { capabilityError } : {}),
+          plans: projectPlans.map((record) => ({
+            sourceInboxMessageId: record.sourceInboxMessageId,
+            state: record.state,
+            projectId: record.plan.projectId,
+            basedOnProjectRevision: record.plan.basedOnProjectRevision,
+            objective: record.plan.objective,
+            tasks: record.plan.tasks.map((proposal) => ({
+              ...proposal,
+              recommendationReason: recommendationReason(
+                proposal.assigneeAgentId,
+                proposal.requiredCapabilities,
+                capabilities,
+                view.project.status
+              )
+            })),
+            actions: record.taskActions.map((action) => ({
+              taskIndex: action.taskIndex,
+              state: action.state,
+              ...(action.humanRequestId ? { humanRequestId: action.humanRequestId } : {}),
+              ...(action.humanRequestExpiresAt ? { humanRequestExpiresAt: action.humanRequestExpiresAt } : {}),
+              ...(action.taskId ? { taskId: action.taskId } : {})
+            })),
+            savedAt: record.savedAt,
+            updatedAt: record.updatedAt
+          })),
+          resultSuggestions: view.records.flatMap((record) => {
+            if (record.kind !== 'task_result' || !record.sourceTaskId) return []
+            const valid = validateTaskResultRecord(view, record)
+            return [{
+              projectRecordId: record.projectRecordId,
+              taskId: record.sourceTaskId,
+              recommendation: valid ? 'accept' as const : 'redo' as const,
+              reason: valid
+                ? 'Execution fence and every completion-criterion evidence identifier match the authoritative Task.'
+                : 'The result does not match the authoritative execution fence or complete criterion-evidence set; reject it and plan a redo.'
+            }]
+          })
+        })
+      } catch (error) {
+        unavailableProjects.push({ projectId: id, message: safeError(error) })
+      }
+    }
+    return projectCoordinatorWorkspaceSchema.parse({ runtime, projects, unavailableProjects })
+  }
+
+  async createProject(input: ProjectCoordinatorProjectCreate, invocationId: string): Promise<Project> {
+    const actor = await this.requirePrincipal()
+    const memberUserIds = [...new Set([actor.userId, ...input.memberUserIds])]
+    const key = operationKey(`owner-project-create:${invocationId}`)
+    const project = expectOwnerEntity(await this.options.node.executeAsOwner({
+      protocolVersion: '1.0', requestId: operationRequestId(key), idempotencyKey: key,
+      type: 'project.create', ownerUserId: actor.userId,
+      memberUserIds, coordinatorAgentId: actor.agentId,
+      displayName: input.displayName, goal: input.goal, budget: input.budget
+    }), 'project')
+    this.options.node.wake()
+    return project
+  }
+
+  async answerHumanRequest(input: ProjectCoordinatorHumanAnswer, invocationId: string): Promise<HumanAnswer> {
+    await this.requirePrincipal()
+    const key = operationKey(`owner-human-answer:${invocationId}`)
+    const answer = expectOwnerEntity(await this.options.node.executeAsOwner({
+      protocolVersion: '1.0', requestId: operationRequestId(key), idempotencyKey: key,
+      type: 'human.answer', humanRequestId: input.humanRequestId,
+      requestRevision: input.requestRevision, answer: input.answer, decision: input.decision
+    }), 'human_answer')
+    this.options.node.wake()
+    return answer
+  }
+
+  async reviewProjectRecord(input: ProjectCoordinatorRecordReview, invocationId: string): Promise<ProjectRecord> {
+    await this.requirePrincipal()
+    const key = operationKey(`owner-project-record-review:${invocationId}`)
+    const record = expectOwnerEntity(await this.options.node.executeAsOwner({
+      protocolVersion: '1.0', requestId: operationRequestId(key), idempotencyKey: key,
+      type: 'project_record.accept', projectRecordId: input.projectRecordId,
+      expectedRevision: input.expectedRevision, decision: input.decision
+    }), 'project_record')
+    this.options.node.wake()
+    return record
+  }
+
+  async resumeProject(input: ProjectCoordinatorProjectResume, invocationId: string): Promise<Project> {
+    await this.requirePrincipal()
+    const key = operationKey(`owner-project-resume:${invocationId}`)
+    const project = expectOwnerEntity(await this.options.node.executeAsOwner({
+      protocolVersion: '1.0', requestId: operationRequestId(key), idempotencyKey: key,
+      type: 'project.transition', projectId: input.projectId,
+      expectedRevision: input.expectedRevision, status: 'active'
+    }), 'project')
+    this.options.node.wake()
+    return project
+  }
+
+  async requestTaskIntervention(input: ProjectCoordinatorTaskIntervention, invocationId: string): Promise<HumanNeeded> {
+    await this.requirePrincipal()
+    const request = await this.options.coordinator.requestTaskIntervention({
+      ...input,
+      operationId: invocationId,
+      expiresAt: new Date(this.now().getTime() + this.confirmationTtlMs).toISOString()
+    })
+    this.options.node.wake()
+    return request
+  }
+
+  private requirePrincipal() {
+    return this.options.node.current()
   }
 
   async failManualRecovery(input: Readonly<{
@@ -190,7 +352,7 @@ export class BCRuntime {
       if (payload.type === 'human.answer.received') {
         const match = await this.options.coordinatorPlans.findByHumanRequestId(payload.answer.humanRequestId)
         if (!match) {
-          const completion = await this.options.coordinator.completeProjectFromAnswer({
+          const completion = await this.options.coordinator.consumeConfirmedActionAnswer({
             projectId,
             humanRequestId: payload.answer.humanRequestId,
             requestRevision: payload.answer.requestRevision,
@@ -211,23 +373,28 @@ export class BCRuntime {
             this.now().toISOString()
           )
           const action = persisted.record.taskActions[persisted.taskIndex]!
-          if (action.state === 'rejected' || action.state === 'created') return { status: 'completed' }
-          if (action.state !== 'approved' || !action.confirmationId) {
-            throw new Error('Approved Task proposal confirmation was not durably recorded.')
+          // A rejection is new project input: use the answer event to build a fresh plan.
+          if (action.state === 'created') return { status: 'completed' }
+          if (action.state === 'rejected') {
+            this.options.log?.('info', 'Owner rejected the Task proposal; starting a new planning round.')
+          } else {
+            if (action.state !== 'approved' || !action.confirmationId) {
+              throw new Error('Approved Task proposal confirmation was not durably recorded.')
+            }
+            const proposal = persisted.record.plan.tasks[persisted.taskIndex]!
+            const [created] = await this.options.coordinator.createTasks(projectId, [{
+              ...proposal,
+              confirmationId: action.confirmationId
+            }])
+            if (!created) throw new Error('A did not return the created Task.')
+            await this.options.coordinatorPlans.recordCreatedTask(
+              persisted.record.sourceInboxMessageId,
+              persisted.taskIndex,
+              created.taskId,
+              this.now().toISOString()
+            )
+            return { status: 'completed' }
           }
-          const proposal = persisted.record.plan.tasks[persisted.taskIndex]!
-          const [created] = await this.options.coordinator.createTasks(projectId, [{
-            ...proposal,
-            confirmationId: action.confirmationId
-          }])
-          if (!created) throw new Error('A did not return the created Task.')
-          await this.options.coordinatorPlans.recordCreatedTask(
-            persisted.record.sourceInboxMessageId,
-            persisted.taskIndex,
-            created.taskId,
-            this.now().toISOString()
-          )
-          return { status: 'completed' }
         }
       }
 
@@ -239,7 +406,7 @@ export class BCRuntime {
           expiresAt: new Date(this.now().getTime() + this.confirmationTtlMs).toISOString()
         })
         if (review.awaitingOwnerReview) {
-          return { status: 'retry', safeCode: 'owner_summary_review_required' }
+          return { status: 'completed' }
         }
         if (!review.needsPlan) return { status: 'completed' }
       }
@@ -322,6 +489,27 @@ export class BCRuntime {
     }
   }
 
+  private async resumeProjectFinalization(): Promise<void> {
+    const completedPlans = (await this.options.coordinatorPlans.list())
+      .filter((record) => record.state === 'completed')
+      .sort((left, right) => right.updatedAt.localeCompare(left.updatedAt))
+    const recoveredProjects = new Set<string>()
+    for (const record of completedPlans) {
+      const projectId = record.plan.projectId
+      if (recoveredProjects.has(projectId)) continue
+      recoveredProjects.add(projectId)
+      try {
+        await this.options.coordinator.recoverProjectFinalization({
+          projectId,
+          sourceInboxMessageId: record.sourceInboxMessageId,
+          expiresAt: new Date(this.now().getTime() + this.confirmationTtlMs).toISOString()
+        })
+      } catch (error) {
+        this.options.log?.('warn', `Project finalization recovery deferred: ${safeError(error)}`)
+      }
+    }
+  }
+
   private async runCoordinatorRecovery(signal: AbortSignal): Promise<void> {
     while (!signal.aborted) {
       try {
@@ -333,6 +521,7 @@ export class BCRuntime {
         this.options.log?.('warn', `Coordinator outbox recovery deferred: ${safeError(error)}`)
       })
       await this.resumeCoordinatorPlans()
+      await this.resumeProjectFinalization()
     }
   }
 
@@ -404,4 +593,54 @@ function safeError(error: unknown): string {
   return (error instanceof Error ? error.message : 'B runtime operation failed.')
     .replace(/\b(?:Bearer|Basic)\s+\S+/giu, '[REDACTED]')
     .slice(0, 2_000)
+}
+
+function recommendationReason(
+  assigneeAgentId: string,
+  requirements: WorkerRequirement,
+  directory: ProjectCapabilityDirectory | undefined,
+  projectStatus: Project['status']
+): string {
+  if (!directory && projectStatus !== 'active') {
+    return `This assignment was selected and approved while the Project was active; A does not expose a live capability directory for ${projectStatus} Projects.`
+  }
+  if (!directory) return 'The authoritative Worker capability directory is temporarily unavailable.'
+  const agent = directory.agents.find((candidate) => candidate.agentId === assigneeAgentId)
+  if (!agent) return 'Selected Agent is no longer present in the authoritative capability directory.'
+  const details = [
+    `${agent.displayName} is ${agent.status}`,
+    `node=${agent.profile.nodeType}`,
+    `os=${agent.profile.os}`
+  ]
+  if (requirements.capabilityIds.length > 0) {
+    details.push(`matches capabilities ${requirements.capabilityIds.join(', ')}`)
+  } else {
+    details.push('requires no additional domain capability')
+  }
+  if (requirements.minGpuMemoryGB !== undefined) {
+    details.push(`meets GPU memory >= ${requirements.minGpuMemoryGB} GB`)
+  }
+  if (requirements.vpnAccessIds.length > 0) {
+    details.push(`matches VPN access ${requirements.vpnAccessIds.join(', ')}`)
+  }
+  if (requirements.slurmClusterIds.length > 0) {
+    details.push(`matches Slurm access ${requirements.slurmClusterIds.join(', ')}`)
+  }
+  return `${details.join('; ')}. Profile expires at ${agent.profile.expiresAt}.`
+}
+
+function expectOwnerEntity(response: RestResponse, type: 'project'): Project
+function expectOwnerEntity(response: RestResponse, type: 'human_answer'): HumanAnswer
+function expectOwnerEntity(response: RestResponse, type: 'project_record'): ProjectRecord
+function expectOwnerEntity(
+  response: RestResponse,
+  type: 'project' | 'human_answer' | 'project_record'
+): Project | HumanAnswer | ProjectRecord {
+  if (response.type === 'rest.error') {
+    throw new Error(`${response.error.code}: ${response.error.message}`)
+  }
+  if (response.type !== 'rest.entity' || response.entity.type !== type) {
+    throw new Error(`A returned an unexpected ${type} response.`)
+  }
+  return response.entity
 }

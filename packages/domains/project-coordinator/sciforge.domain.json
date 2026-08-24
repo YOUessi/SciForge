@@ -9,14 +9,25 @@
   "module": {
     "id": "sciforge.project-coordinator",
     "displayName": "Project Coordinator and Worker Runner",
-    "version": "1.1.0",
+    "version": "1.2.0",
     "hostApi": {
       "minimum": "1.4.0",
       "maximumExclusive": "2.0.0"
     },
     "priority": 73
   },
-  "contributionContracts": {},
+  "contributionContracts": {
+    "project-coordinator.workbench-right-panel": {
+      "location": "workbench.right-panel",
+      "title": "projectCoordinatorTitle",
+      "resourceKind": "project-coordinator"
+    },
+    "project-coordinator.workbench-toolbar-action": {
+      "location": "workbench.topbar",
+      "commandId": "project-coordinator.open",
+      "label": "projectCoordinatorToolbar"
+    }
+  },
   "packaging": {
     "bundled": true,
     "runtime": {
@@ -39,6 +50,32 @@
         {
           "kind": "main.runtime-lifecycle",
           "id": "project-coordinator.runtime-lifecycle",
+          "priority": 73
+        }
+      ]
+    },
+    {
+      "process": "renderer",
+      "export": "./renderer",
+      "contributions": [
+        {
+          "kind": "renderer.workbench-right-panel",
+          "id": "project-coordinator.workbench-right-panel",
+          "priority": 73
+        },
+        {
+          "kind": "renderer.command",
+          "id": "project-coordinator.open",
+          "priority": 73
+        },
+        {
+          "kind": "renderer.workbench-toolbar-action",
+          "id": "project-coordinator.workbench-toolbar-action",
+          "priority": 73
+        },
+        {
+          "kind": "renderer.i18n-resource",
+          "id": "project-coordinator.translations",
           "priority": 73
         }
       ]
